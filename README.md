@@ -45,11 +45,11 @@ npm run check
 npm run test
 npm run build
 cd ..
-go test ./...
-wails dev
+go test -tags webkit2_41 ./...
+wails dev -tags webkit2_41
 ```
 
-生产 Wails 构建使用 `wails build`。Linux Wails 构建和运行需要 GTK 3 与 WebKitGTK 4.1；运行还需要相应系统库和字体。具体系统基线、交叉构建方式和运行依赖见 [`build/ffmpeg/BUILDING.txt`](build/ffmpeg/BUILDING.txt)。
+生产 Wails 构建使用 `wails build -tags webkit2_41`（macOS 与 Windows 上 `-tags webkit2_41` 可省略；Linux Wails 构建和运行需要 GTK 3 与 WebKitGTK 4.1，运行还需要相应系统库和字体）。具体系统基线、交叉构建方式和运行依赖见 [`build/ffmpeg/BUILDING.txt`](build/ffmpeg/BUILDING.txt)。
 
 启动后，使用“添加文件”或将媒体拖入应用，检查识别到的流，设置本地输出路径并添加任务。输出文件不会与输入文件同名。若目标路径已存在，应用会先要求明确确认。队列结束后，可在任务行查看输出路径及错误信息。
 
