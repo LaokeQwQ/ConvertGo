@@ -3,17 +3,17 @@ name: CodeQL
 on:
   pull_request:
     branches: [dev, master]
-    types: [opened, reopened, synchronize, edited, ready_for_review]
+    types: [opened, reopened, synchronize, ready_for_review]
   push:
-    branches: [dev]
+    branches: [dev, master]
   schedule:
     - cron: '31 4 * * 1'
 
 permissions: {}
 
 concurrency:
-  group: "${{ github.workflow }}-${{ github.ref }}"
-  cancel-in-progress: true
+  group: "${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}"
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   analyze-go:
@@ -50,14 +50,14 @@ jobs:
         working-directory: frontend
         run: npm run build
       - name: Initialize Go analysis
-        uses: github/codeql-action/init@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           languages: go
           build-mode: manual
       - name: Build Go packages for CodeQL
         run: go build -tags webkit2_41 ./...
       - name: Analyze Go and upload SARIF
-        uses: github/codeql-action/analyze@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           category: /language:go
           upload: always
@@ -75,7 +75,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Initialize JavaScript and TypeScript analysis
-        uses: github/codeql-action/init@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           languages: javascript-typescript
           build-mode: none
@@ -85,7 +85,7 @@ jobs:
               - frontend/dist/**
               - frontend/node_modules/**
       - name: Analyze JavaScript and TypeScript and upload SARIF
-        uses: github/codeql-action/analyze@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           category: /language:javascript-typescript
           upload: always

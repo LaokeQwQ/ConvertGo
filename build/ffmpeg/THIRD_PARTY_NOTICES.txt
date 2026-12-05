@@ -24,18 +24,21 @@ URL and SHA-256 for every library actually used by the current target:
   LAME         LGPL-2.0-or-later
   zlib         Zlib
   Expat        MIT
-  FreeType     FreeType Project License (FTL)
+  FreeType     GPL-2.0-or-later (elected over FTL for GPLv2 compatibility)
   FriBidi      LGPL-2.1-or-later
   HarfBuzz     MIT-style licenses, see its complete upstream notices
   Fontconfig   MIT-style license (Linux targets only)
+  libass       ISC
   nv-codec-headers  MIT (Linux amd64 and Windows amd64 only)
 
 Some upstream trees include additional files with their own notices. The
 complete source archives and copied upstream license files, not this short
 index, are authoritative for those terms and copyright attributions.
 
-FreeType acknowledgement: Portions of this software are copyright
-The FreeType Project (www.freetype.org). All rights reserved.
+FreeType license election: FreeType is dual-licensed under the FreeType
+Project License (FTL) and GPL-2.0-or-later. This GPLv2-compatible bundle
+elects GPL-2.0-or-later (see licenses/freetype/docs/GPLv2.TXT). Portions of
+FreeType are copyright The FreeType Project (www.freetype.org).
 
 Windows builds use the source-pinned LLVM-MinGW toolchain. Runtime license
 files from that exact toolchain are included under licenses/llvm-mingw/.

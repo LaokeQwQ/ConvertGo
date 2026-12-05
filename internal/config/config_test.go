@@ -11,8 +11,19 @@ import (
 
 func TestDefaultsForLocaleAndPlatform(t *testing.T) {
 	for _, test := range []struct{ locale, want string }{
-		{"zh_CN.UTF-8", "zh-CN"}, {"en_US.UTF-8", "en-US"},
-		{"en-US", "en-US"}, {"fr_FR.UTF-8", "zh-CN"}, {"", "zh-CN"},
+		{"zh_CN.UTF-8", "zh-CN"},
+		{"zh-TW", "zh-CN"},
+		{"zh", "zh-CN"},
+		{"en_US.UTF-8", "en-US"},
+		{"en-US", "en-US"},
+		{"en_GB.UTF-8", "en-US"},
+		{"en-GB", "en-US"},
+		{"en-AU", "en-US"},
+		{"en-CA", "en-US"},
+		{"en", "en-US"},
+		{"en_GB:en", "en-US"},
+		{"fr_FR.UTF-8", "zh-CN"},
+		{"", "zh-CN"},
 	} {
 		t.Run(test.locale, func(t *testing.T) {
 			got := defaultsFor(test.locale, "Test UI Font")
@@ -100,6 +111,7 @@ func TestSettingsValidationRejectsInvalidFields(t *testing.T) {
 		"theme":           func(s *Settings) { s.Theme = "neon" },
 		"accent":          func(s *Settings) { s.AccentHex = "red" },
 		"font":            func(s *Settings) { s.FontFamily = " " },
+		"font nul":        func(s *Settings) { s.FontFamily = "Inter\x00" },
 		"jobs":            func(s *Settings) { s.MaxConcurrentJobs = 0 },
 		"source":          func(s *Settings) { s.UpdateSource = "other" },
 		"mirror missing":  func(s *Settings) { s.UpdateSource = "mirror" },
@@ -116,6 +128,10 @@ func TestSettingsValidationRejectsInvalidFields(t *testing.T) {
 			s.UpdateSource = "mirror"
 			s.UpdateMirrorURL = "https://example.com/releases#section"
 		},
+		"mirror trailing hash": func(s *Settings) {
+			s.UpdateSource = "mirror"
+			s.UpdateMirrorURL = "https://example.com/releases#"
+		},
 		"ffmpeg relative":  func(s *Settings) { s.FFmpegPath = "ffmpeg" },
 		"ffmpeg missing":   func(s *Settings) { s.FFmpegPath = filepath.Join(t.TempDir(), "missing-ffmpeg") },
 		"ffmpeg directory": func(s *Settings) { s.FFmpegPath = t.TempDir() },
@@ -130,9 +146,23 @@ func TestSettingsValidationRejectsInvalidFields(t *testing.T) {
 		})
 	}
 	valid := DefaultSettings()
+	valid.FontFamily = ""
 	valid.UpdateSource, valid.UpdateMirrorURL = "mirror", "https://example.com/releases"
 	if err := valid.Validate(); err != nil {
-		t.Fatal(err)
+		t.Fatalf("empty FontFamily / valid mirror rejected: %v", err)
+	}
+}
+
+func TestEmptyFontFamilyRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	s := DefaultSettings()
+	s.FontFamily = ""
+	if err := saveSettings(path, s); err != nil {
+		t.Fatalf("save empty font family: %v", err)
+	}
+	got, err := loadSettings(path)
+	if err != nil || got.FontFamily != "" {
+		t.Fatalf("loaded font_family=%q err=%v", got.FontFamily, err)
 	}
 }
 
@@ -200,6 +230,43 @@ func TestMalformedProfilesPreservedOnLoadAndSave(t *testing.T) {
 	}
 }
 
+func TestIsReservedEncoderOption(t *testing.T) {
+	reserved := []string{
+		"", "   ", "-", "---", " -- ", ":v", "-:a",
+		"i", "-i", "--I", "input", "y", "n", "overwrite", "f", "format", "o", "output",
+		"map", "map:0", "map_metadata", "map_chapters",
+		"filter", "filter:v", "filter_complex", "filter_complex_threads", "filter_complex_script", "filter_script",
+		"vf", "af", "ss", "to", "t",
+		"c", "c:v", "codec", "codec:a", "vcodec", "acodec", "scodec", "dcodec",
+		"vn", "an", "sn", "dn",
+		"progress", "nostdin", "stdin",
+		"hwaccel", "hwaccel_device", "init_hw_device", "filter_hw_device", "vaapi_device",
+		"vstats", "vstats_file", "passlogfile", "sdp_file", "dump_attachment", "attach",
+		"pre", "fpre", "vpre", "apre", "spre",
+		"report", "loglevel", "v", "-V", "stats", "stats_period",
+		"stats_enc_pre", "stats_enc_post", "stats_mux_pre",
+		"override_ffserver", "dump", "hex",
+		"protocol", "protocols", "protocol_blacklist", "protocol_whitelist",
+	}
+	for _, key := range reserved {
+		if !IsReservedEncoderOption(key) {
+			t.Errorf("IsReservedEncoderOption(%q) = false, want true", key)
+		}
+	}
+
+	allowed := []string{
+		"crf", "-crf", "preset", "tune", "b", "b:v", "b:a", "pix_fmt", "movflags",
+		"tag:v", "tag:a", "vbr", "profile:v", "level", "maxrate", "bufsize",
+		"x264-params", "x265-params", "svtav1-params", "cpu-used", "cq", "rc",
+		"threads", "ar", "ac", "compression_level",
+	}
+	for _, key := range allowed {
+		if IsReservedEncoderOption(key) {
+			t.Errorf("IsReservedEncoderOption(%q) = true, want false", key)
+		}
+	}
+}
+
 func TestProfilesRejectDuplicateIDsAndInvalidOptions(t *testing.T) {
 	profile := Profile{ID: "one", Name: "One", Container: "mp4"}
 	path := filepath.Join(t.TempDir(), "profiles.json")
@@ -213,6 +280,40 @@ func TestProfilesRejectDuplicateIDsAndInvalidOptions(t *testing.T) {
 	profile.VideoOptions = map[string]string{"preset": "medium\x00extra"}
 	if err := profile.Validate(); err == nil {
 		t.Fatal("NUL option accepted")
+	}
+	profile.VideoOptions = map[string]string{"---": "1"}
+	if err := profile.Validate(); err == nil {
+		t.Fatal("dash-only option accepted")
+	}
+	profile.VideoOptions = map[string]string{"vstats_file": "/tmp/leak"}
+	if err := profile.Validate(); err == nil {
+		t.Fatal("reserved option accepted in profile")
+	}
+	profile.VideoOptions = map[string]string{"crf": "20", "-crf": "22"}
+	if err := profile.Validate(); err == nil {
+		t.Fatal("duplicate normalized video options accepted")
+	}
+	profile.VideoOptions = nil
+	profile.AudioOptions = map[string]string{"b:a": "128k", "--B:a": "192k"}
+	if err := profile.Validate(); err == nil {
+		t.Fatal("duplicate normalized audio options accepted")
+	}
+	copyProfile := Profile{
+		ID:           "remux",
+		Name:         "Lossless remux",
+		Container:    "mp4",
+		VideoEncoder: "copy",
+		AudioEncoder: "copy",
+		VideoOptions: map[string]string{"b": "2M"},
+		AudioOptions: map[string]string{"b": "128k"},
+	}
+	if err := copyProfile.Validate(); err != nil {
+		t.Fatalf("stream copy profile rejected: %v", err)
+	}
+	badEnc := copyProfile
+	badEnc.VideoEncoder = "-libx264"
+	if err := badEnc.Validate(); err == nil {
+		t.Fatal("flag-prefixed video encoder accepted")
 	}
 }
 

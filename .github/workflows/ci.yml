@@ -3,7 +3,7 @@ name: CI
 on:
   pull_request:
     branches: [dev, master]
-    types: [opened, reopened, synchronize, edited, ready_for_review]
+    types: [opened, reopened, synchronize, ready_for_review]
   push:
     branches: [dev, master]
 
@@ -11,8 +11,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: "${{ github.workflow }}-${{ github.ref }}"
-  cancel-in-progress: true
+  group: "${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}"
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   go-test:
@@ -44,6 +44,10 @@ jobs:
       - name: Build embedded frontend assets
         working-directory: frontend
         run: npm run build
+      - name: Vet Go packages (native and Windows)
+        run: |
+          go vet -tags webkit2_41 ./...
+          GOOS=windows go vet ./internal/...
       - name: Run Go tests with race detection
         run: go test -race -tags webkit2_41 ./...
 
@@ -87,4 +91,4 @@ jobs:
           go-version-file: go.mod
           cache-dependency-path: go.sum
       - name: Check GitHub Actions workflows
-        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 -shellcheck= -pyflakes= -color .github/workflows/*.yml
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 -pyflakes= -color .github/workflows/*.yml

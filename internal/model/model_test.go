@@ -70,12 +70,149 @@ func TestValidateJobSpecRequiresSubtitleStreamForSubtitleModes(t *testing.T) {
 }
 
 func TestEncoderOptionsRejectReservedKeys(t *testing.T) {
-	for _, key := range []string{"i", "map", "progress", "y", "filter_complex", "output", "protocol_whitelist"} {
+	for _, key := range []string{
+		"i", "map", "progress", "y", "filter_complex", "output", "protocol_whitelist",
+		"vcodec", "acodec", "scodec", "vn", "an", "sn", "dn",
+		"vstats_file", "passlogfile", "sdp_file", "filter_script", "dump_attachment",
+		"---", "  -i  ", "--filter_complex_script",
+	} {
 		spec := validSpec()
 		spec.EncoderOptions = map[string]string{key: "x"}
 		if err := spec.Validate(); err == nil {
 			t.Errorf("reserved option key %q accepted", key)
 		}
+	}
+}
+
+func TestEncoderOptionsRejectDuplicateNormalizedKeys(t *testing.T) {
+	spec := validSpec()
+	spec.EncoderOptions = map[string]string{"-crf": "20", "crf": "23"}
+	if err := spec.Validate(); err == nil {
+		t.Fatal("duplicate normalized keys in EncoderOptions accepted")
+	}
+
+	spec = validSpec()
+	spec.Profile.VideoOptions = map[string]string{"--Preset": "fast", "preset": "slow"}
+	if err := spec.Validate(); err == nil {
+		t.Fatal("duplicate normalized keys in VideoOptions accepted")
+	}
+
+	spec = validSpec()
+	spec.Profile.AudioOptions = map[string]string{"-b:a": "128k", "b:a": "192k"}
+	if err := spec.Validate(); err == nil {
+		t.Fatal("duplicate normalized keys in AudioOptions accepted")
+	}
+}
+
+func TestValidateJobSpecStreamCopyRules(t *testing.T) {
+	spec := validSpec()
+	spec.Profile.VideoEncoder = "copy"
+	spec.Profile.AudioEncoder = "copy"
+	if err := spec.Validate(); err != nil {
+		t.Fatalf("clean stream copy rejected: %v", err)
+	}
+
+	// Subtitle copy is compatible with video stream copy.
+	sub := 2
+	spec.SubtitleMode = SubtitleModeCopy
+	spec.SubtitleStream = &sub
+	if err := spec.Validate(); err != nil {
+		t.Fatalf("stream copy with subtitle copy rejected: %v", err)
+	}
+
+	incompatible := []struct {
+		name   string
+		mutate func(*JobSpec)
+	}{
+		{"crop", func(s *JobSpec) { s.Crop = &CropRect{X: 0, Y: 0, Width: 320, Height: 180} }},
+		{"scale positive", func(s *JobSpec) { s.Width, s.Height = 640, 360 }},
+		{"scale -2", func(s *JobSpec) { s.Width, s.Height = -2, 720 }},
+		{"frameRate", func(s *JobSpec) { s.FrameRate = "24" }},
+		{"deinterlace", func(s *JobSpec) { s.Deinterlace = true }},
+		{"subtitle burn", func(s *JobSpec) {
+			idx := 2
+			s.SubtitleMode = SubtitleModeBurn
+			s.SubtitleStream = &idx
+		}},
+		{"concat video copy", func(s *JobSpec) {
+			s.Mode = JobModeConcatenate
+			s.Inputs = []string{"a.mp4", "b.mp4"}
+		}},
+		{"concat audio copy", func(s *JobSpec) {
+			s.Mode = JobModeConcatenate
+			s.Inputs = []string{"a.mp4", "b.mp4"}
+			s.Profile.VideoEncoder = "libx264"
+			s.Profile.AudioEncoder = "copy"
+		}},
+	}
+	for _, tc := range incompatible {
+		t.Run(tc.name, func(t *testing.T) {
+			s := validSpec()
+			s.Profile.VideoEncoder = "copy"
+			s.Profile.AudioEncoder = "copy"
+			tc.mutate(&s)
+			if err := s.Validate(); err == nil {
+				t.Fatalf("expected error for %s with stream copy", tc.name)
+			}
+		})
+	}
+}
+
+func TestValidateJobSpecScaleDimensions(t *testing.T) {
+	validCases := [][2]int{
+		{0, 0}, {640, 360}, {1280, -2}, {-2, 720}, {2, 2},
+	}
+	for _, dim := range validCases {
+		spec := validSpec()
+		spec.Width, spec.Height = dim[0], dim[1]
+		if err := spec.Validate(); err != nil {
+			t.Errorf("scale (%d, %d) rejected: %v", dim[0], dim[1], err)
+		}
+	}
+	invalidCases := [][2]int{
+		{320, 0}, {0, 240}, {-2, 0}, {0, -2}, {-2, -2},
+		{321, 180}, {320, 181}, {-1, 720}, {-4, 720}, {1, 2},
+	}
+	for _, dim := range invalidCases {
+		spec := validSpec()
+		spec.Width, spec.Height = dim[0], dim[1]
+		if err := spec.Validate(); err == nil {
+			t.Errorf("invalid scale (%d, %d) accepted", dim[0], dim[1])
+		}
+	}
+}
+
+func TestValidateJobSpecCropOverflowAndFrameRate(t *testing.T) {
+	spec := validSpec()
+	spec.Crop = &CropRect{X: int(^uint(0)>>1) - 2, Y: 0, Width: 4, Height: 4}
+	if err := spec.Validate(); err == nil {
+		t.Fatal("overflowing crop rectangle accepted")
+	}
+
+	for _, validFPS := range []string{"", "   ", "24", " 29.97 ", " 30000/1001 ", "60"} {
+		spec := validSpec()
+		spec.FrameRate = validFPS
+		if err := spec.Validate(); err != nil {
+			t.Errorf("valid fps %q rejected: %v", validFPS, err)
+		}
+		spec.ApplyDefaults()
+		if spec.FrameRate != "" && (spec.FrameRate[0] == ' ' || spec.FrameRate[len(spec.FrameRate)-1] == ' ') {
+			t.Errorf("ApplyDefaults did not trim FrameRate: %q", spec.FrameRate)
+		}
+	}
+	for _, invalidFPS := range []string{"24.", ".5", "30.5/1", "0", "0/1", "30/0", "-24", "1/2/3", "abc"} {
+		spec := validSpec()
+		spec.FrameRate = invalidFPS
+		if err := spec.Validate(); err == nil {
+			t.Errorf("invalid fps %q accepted", invalidFPS)
+		}
+	}
+
+	spec = validSpec()
+	spec.Profile.VideoEncoder = ""
+	spec.Profile.AudioEncoder = ""
+	if err := spec.Validate(); err == nil {
+		t.Fatal("profile with neither video nor audio encoder accepted")
 	}
 }
 

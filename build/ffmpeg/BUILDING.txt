@@ -41,21 +41,22 @@ minimum deployment target, matching the Go 1.26 runtime baseline.
 GNU-compatible make must be available as make. Linux amd64/arm64 builds run
 in native Ubuntu 24.04 userlands (glibc 2.39 baseline). The application uses
 the webkit2_41 build tag. Linux i386 has a Debian 12/glibc 2.36 baseline.
-Linux i386 uses the pinned Debian bookworm i386 image in release.yml and
-linux-386.sh, installs the same Go version as go.mod from go.dev after
-checking its SHA-256, and runs a 32-bit Wails CLI with -platform linux.
-Wails' explicit linux/386 CLI target is not in its allowlist; native linux
-selects the CLI's GOARCH instead.
+Linux i386 uses the pinned Debian bookworm i386 image in release.yml invoked
+under linux32 with linux-386.sh, installs the same Go version as go.mod from
+go.dev after checking its SHA-256, and runs a 32-bit Wails CLI with -platform
+linux. Wails' explicit linux/386 CLI target is not in its allowlist; native
+linux selects the CLI's GOARCH instead.
 
-Windows builds run on Linux x86_64 with the exact LLVM-MinGW archive and
-SHA-256 pinned in build.py. C++ and MinGW support runtimes are linked
-statically; the Microsoft UCRT is supplied by Windows, not redistributed.
-Windows 10+ and a separately installed WebView2 Runtime are required. The
-Wails build uses -webview2 error, never an automatic runtime download.
-Matching LLVM 20.1.8 runtime-component source archives, the exact MinGW-w64
-commit archive and the 20250709 toolchain build scripts are source-pinned
-and included in Windows bundles, along with the toolchain runtime notices.
-The toolchain recipe pins LLVM_VERSION=llvmorg-20.1.8 and
+Windows FFmpeg sidecars are cross-built on Linux x86_64 with the exact
+LLVM-MinGW archive and SHA-256 pinned in build.py (the Windows Go/Wails
+application itself compiles with CGO_ENABLED=0). C++ and MinGW support runtimes
+are linked statically; the Microsoft UCRT is supplied by Windows, not
+redistributed. Windows 10+ and a separately installed WebView2 Runtime are
+required. The Wails build uses -webview2 error, never an automatic runtime
+download. Matching LLVM 20.1.8 runtime-component source archives, the exact
+MinGW-w64 commit archive and the 20250709 toolchain build scripts are
+source-pinned and included in Windows bundles, along with the toolchain runtime
+notices. The toolchain recipe pins LLVM_VERSION=llvmorg-20.1.8 and
 MINGW_W64_VERSION=a0e69f7bc83a29b40e68355aac3e0c39b113b20f. Its build-all.sh
 can rebuild the compiler/support runtimes; source component archives retain
 their original upstream layout and can be substituted into that checkout.
@@ -82,12 +83,13 @@ to bound compilation parallelism.
 Codec and backend configuration
 -------------------------------
 All targets explicitly enable GPL code, libx264 and libx265. The source set
-also supplies libvpx VP9, libopus, libmp3lame, libass, FreeType, FriBidi,
-HarfBuzz, zlib and Expat. Linux adds Fontconfig and uses the distribution's
-/etc/fonts configuration and installed fonts. Windows uses DirectWrite;
-macOS uses CoreText. Assembly optimizations in x264/x265 and libass are
-intentionally disabled for a portable initial source-build configuration;
-libvpx uses its generic compiler target. No speed benchmark is implied.
+also supplies libvpx VP9, libopus, libmp3lame, libass, FreeType (under
+GPL-2.0-or-later), FriBidi, HarfBuzz, zlib and Expat. Linux adds Fontconfig and
+uses the distribution's /etc/fonts configuration and installed fonts. Windows
+uses DirectWrite; macOS uses CoreText. Target-appropriate SIMD and assembly
+optimizations are enabled for x264, libvpx (using explicit target tuples),
+libopus intrinsics, FFmpeg x86asm (except linux-386 PIC), x265 (on amd64 and
+native arm64), and libass (on x86/x86_64; disabled on arm64 for 0.17.3).
 
 The recipe never enables nonfree. Network protocols, device inputs, ffplay
 and dependency autodetection are disabled. Required libraries are selected
@@ -106,7 +108,8 @@ Release packaging
 -----------------
 release.py builds the project-pinned Wails version and takes --version and
 --repository. It embeds main.version and main.githubRepository using linker
-flags, and packages the exact matching sidecar directory. Linux archives
+flags, stamps productVersion in wails.json for platform metadata during the
+build, and packages the exact matching sidecar directory. Linux archives
 and Windows installations place resources/ next to the application;
 macOS places resources/ beside the executable inside Contents/MacOS.
 All platform assets contain the full corresponding FFmpeg/library source
@@ -141,13 +144,14 @@ arguments, output, artifacts or the repository.
 
 The published manifest asset is update-manifest.json. Its exact fields are
 version, assets and signature. Each signed asset has fields in this order:
-os, arch, filename, url, sha256, size. Assets sort by os, arch, filename.
+os, arch, filename, sha256, size. No url field is included in the manifest;
+clients derive each package's sibling download URL from the fetched manifest
+URL (same-origin release/mirror directory). Assets sort by os, arch, filename.
 The signed bytes are compact UTF-8 JSON of {version,assets}, fixed field
 order, HTML escaping disabled, with no signature and no trailing newline.
-The detached Ed25519 signature is base64. Asset URLs are canonical GitHub
-release URLs. A final newline on the published manifest is not signed.
-Every package's size/SHA-256 is recomputed immediately before signing;
-all eight target records and native smoke reports are mandatory.
+The detached Ed25519 signature is base64. A final newline on the published
+manifest is not signed. Every package's size/SHA-256 is recomputed immediately
+before signing; all eight target records and native smoke reports are mandatory.
 
 Upstream references
 -------------------

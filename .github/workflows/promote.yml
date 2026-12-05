@@ -3,9 +3,14 @@ name: Master promotion
 on:
   pull_request:
     branches: [master]
+    # Keep 'edited' so retargeting an existing PR's base branch to master re-runs this required check.
     types: [opened, reopened, synchronize, edited, ready_for_review]
 
 permissions: {}
+
+concurrency:
+  group: "${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}"
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   promotion-source-is-dev:

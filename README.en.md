@@ -45,11 +45,11 @@ npm run check
 npm run test
 npm run build
 cd ..
-go test ./...
-wails dev
+go test -tags webkit2_41 ./...
+wails dev -tags webkit2_41
 ```
 
-A production Wails build uses `wails build`. Linux Wails builds and runtime require GTK 3 and WebKitGTK 4.1; runtime also needs the related system libraries and fonts. See [`build/ffmpeg/BUILDING.txt`](build/ffmpeg/BUILDING.txt) for target-specific system baselines, build instructions, and runtime prerequisites.
+A production Wails build uses `wails build -tags webkit2_41` (`-tags webkit2_41` is required on Linux for WebKitGTK 4.1 and is a no-op on macOS and Windows). Linux Wails builds and runtime require GTK 3 and WebKitGTK 4.1; runtime also needs the related system libraries and fonts. See [`build/ffmpeg/BUILDING.txt`](build/ffmpeg/BUILDING.txt) for target-specific system baselines, build instructions, and runtime prerequisites.
 
 After launch, choose Add files or drop media into the window, inspect the detected streams, set a local output path, and add jobs. Outputs do not use the same path as their inputs. If a target already exists, the app asks before replacing it. After a job finishes, its row shows the output path or the reported error.
 

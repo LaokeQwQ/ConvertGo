@@ -31,6 +31,18 @@ static char *convertgo_font_families(void) {
 }
 
 static char *convertgo_current_locale(void) {
+	CFArrayRef languages = CFLocaleCopyPreferredLanguages();
+	if (languages != NULL) {
+		char *text = NULL;
+		if (CFArrayGetCount(languages) > 0) {
+			CFTypeRef first = CFArrayGetValueAtIndex(languages, 0);
+			if (first != NULL && CFGetTypeID(first) == CFStringGetTypeID()) {
+				text = convertgo_copy_string((CFStringRef)first);
+			}
+		}
+		CFRelease(languages);
+		if (text != NULL) return text;
+	}
 	CFLocaleRef locale = CFLocaleCopyCurrent();
 	if (locale == NULL) return NULL;
 	char *text = convertgo_copy_string(CFLocaleGetIdentifier(locale));
