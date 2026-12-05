@@ -1,14 +1,20 @@
-import { describe, expect, it } from 'vitest'
-import { accentForeground, applyAppearance, contrast, defaults, resolvedTheme, settingsError, themeTokens, validAccent } from './appearance'
+import { describe, expect, it, vi } from 'vitest'
+import { accentForeground, applyAppearance, contrast, defaultFontStack, defaults, resolvedTheme, settingsError, themeTokens, validAccent, validMirror } from './appearance'
 import { catalogs, resolveLocale, translator } from './i18n'
 import { compareVersions } from './versions'
 
 describe('locale selection and catalogs', () => {
-  it('uses a supported OS locale and otherwise defaults to Simplified Chinese', () => {
+  it('matches English and Chinese subtags cleanly and defaults to Simplified Chinese', () => {
     expect(resolveLocale(['en-US'])).toBe('en-US')
+    expect(resolveLocale(['en-GB'])).toBe('en-US')
+    expect(resolveLocale(['en-AU'])).toBe('en-US')
+    expect(resolveLocale(['en'])).toBe('en-US')
+    expect(resolveLocale(['en_CA'])).toBe('en-US')
     expect(resolveLocale(['zh-CN'])).toBe('zh-CN')
-    expect(resolveLocale(['fr-FR', 'en-US'])).toBe('en-US')
-    expect(resolveLocale(['en-GB'])).toBe('zh-CN')
+    expect(resolveLocale(['zh-TW'])).toBe('zh-CN')
+    expect(resolveLocale(['zh'])).toBe('zh-CN')
+    expect(resolveLocale(['fr-FR', 'en-GB'])).toBe('en-US')
+    expect(resolveLocale(['de-DE'])).toBe('zh-CN')
     expect(resolveLocale([])).toBe('zh-CN')
   })
   it('ships matching catalogs and interpolates actual values', () => {
@@ -26,32 +32,63 @@ describe('appearance preferences', () => {
     expect(resolvedTheme('light', true)).toBe('light')
     expect(resolvedTheme('dark', false)).toBe('dark')
   })
-  it('preserves exact approved palette values and readable accent foregrounds', () => {
+  it('preserves exact approved palette values and readable accent contrast against track, canvas, and foreground', () => {
     expect(themeTokens.light.canvas).toBe('#F5F3ED')
     expect(themeTokens.dark.canvas).toBe('#1F2521')
-    for (const palette of Object.values(themeTokens)) {
+    for (const [theme, palette] of Object.entries(themeTokens) as Array<['light' | 'dark', (typeof themeTokens)['light'] | (typeof themeTokens)['dark']]>) {
       expect(contrast(palette.ink, palette.canvas)).toBeGreaterThanOrEqual(4.5)
       expect(contrast(palette.muted, palette.surface)).toBeGreaterThanOrEqual(4.5)
       expect(contrast(palette.accent, accentForeground(palette.accent))).toBeGreaterThanOrEqual(4.5)
+      expect(contrast(palette.accent, palette.rule)).toBeGreaterThanOrEqual(3.0)
+      expect(contrast(palette.accent, palette.canvas)).toBeGreaterThanOrEqual(3.0)
+      expect(validAccent(palette.accent, theme)).toBe(true)
     }
   })
-  it('applies a local font only when available and falls back without downloading', () => {
-    const settings = { ...defaults(['en-US']), theme: 'dark' as const, font_family: 'Local Font', accent_hex: '#123456' }
-    applyAppearance(settings, ['Local Font'], false)
+  it('applies a local font with CJK fallbacks, validates accent for the active theme, and syncs Wails window theme', () => {
+    const rt = (window as unknown as { runtime: { WindowSetBackgroundColour: (...a: number[]) => void; WindowSetDarkTheme: () => void } }).runtime
+    const setBg = vi.spyOn(rt, 'WindowSetBackgroundColour')
+    const setDark = vi.spyOn(rt, 'WindowSetDarkTheme')
+
+    const darkSettings = { ...defaults(['en-US']), theme: 'dark' as const, font_family: 'Local Font', accent_hex: '#5BA4E6' }
+    applyAppearance(darkSettings, ['Local Font'], false)
     expect(document.documentElement.dataset.theme).toBe('dark')
     expect(document.documentElement.lang).toBe('en-US')
     expect(document.documentElement.style.getPropertyValue('--ui-font')).toContain('Local Font')
+    expect(document.documentElement.style.getPropertyValue('--ui-font')).toContain('PingFang SC')
+    expect(document.documentElement.style.getPropertyValue('--accent')).toBe('#5BA4E6')
+    expect(setBg).toHaveBeenCalledWith(31, 37, 33, 255)
+    expect(setDark).toHaveBeenCalledOnce()
+
+    // Invisible dark accent falls back to theme default
+    applyAppearance({ ...darkSettings, accent_hex: '#123456' }, [], false)
+    expect(document.documentElement.style.getPropertyValue('--accent')).toBe(themeTokens.dark.accent)
+    expect(document.documentElement.style.getPropertyValue('--ui-font')).toBe(defaultFontStack)
+
+    // Same dark accent is high-contrast and valid on light theme
+    applyAppearance({ ...darkSettings, theme: 'light', accent_hex: '#123456' }, [], false)
     expect(document.documentElement.style.getPropertyValue('--accent')).toBe('#123456')
-    applyAppearance(settings, [], false)
-    expect(document.documentElement.style.getPropertyValue('--ui-font')).toBe('system-ui, sans-serif')
   })
-  it('rejects invalid accents, concurrency, insecure mirrors and non-local engine overrides', () => {
+  it('rejects invisible accents, trailing ?/# mirror URLs, concurrency bounds, and non-local engine overrides', () => {
     expect(validAccent('red')).toBe(false)
     expect(validAccent('#fff')).toBe(false)
     expect(validAccent('')).toBe(true)
+    expect(validAccent('#D5D9D2', 'light')).toBe(false)
+    expect(validAccent('#FFFFFF', 'light')).toBe(false)
+    expect(validAccent('#46504A', 'dark')).toBe(false)
+    expect(validAccent('#123456', 'dark')).toBe(false)
+    expect(validAccent('#123456', 'light')).toBe(true)
+
+    expect(validMirror('https://mirror.test')).toBe(true)
+    expect(validMirror('https://mirror.test?')).toBe(false)
+    expect(validMirror('https://mirror.test#')).toBe(false)
+    expect(validMirror('https://mirror.test?a=1')).toBe(false)
+    expect(validMirror('https://mirror.test#frag')).toBe(false)
+
     expect(settingsError({ ...defaults(), max_concurrent_jobs: 1.5 })).toBe('invalidConcurrency')
+    expect(settingsError({ ...defaults(), max_concurrent_jobs: 5 }, false, 4)).toBe('invalidConcurrency')
     expect(settingsError({ ...defaults(), update_source: 'mirror', update_mirror_url: 'http://mirror.test' })).toBe('invalidMirror')
     expect(settingsError({ ...defaults(), update_source: 'mirror', update_mirror_url: 'https://user:pass@mirror.test' })).toBe('invalidMirror')
+    expect(settingsError({ ...defaults(), update_source: 'mirror', update_mirror_url: 'https://mirror.test#' })).toBe('invalidMirror')
     expect(settingsError({ ...defaults(), ffmpeg_path: 'https://example.test/ffmpeg' })).toBe('invalidFFmpegPath')
   })
 })

@@ -20,6 +20,46 @@ export interface ConversionOptions {
   concatOutput: string
 }
 
+const CONTAINER_EXTENSIONS: Record<string, string> = {
+  matroska: 'mkv',
+  ipod: 'm4a',
+  adts: 'aac',
+  mpegts: 'ts',
+  ogg: 'ogg',
+  opus: 'opus',
+  flv: 'flv',
+  asf: 'wmv',
+  mov: 'mov',
+  mp4: 'mp4',
+  webm: 'webm',
+  mp3: 'mp3',
+  flac: 'flac',
+  wav: 'wav',
+  aiff: 'aiff',
+  caf: 'caf',
+  '3gp': '3gp',
+  m4v: 'm4v',
+  f4v: 'f4v',
+  ogv: 'ogv',
+  oga: 'oga',
+}
+
+export function containerExtension(container: string): string {
+  return CONTAINER_EXTENSIONS[container.toLowerCase()] || container
+}
+
+export function cleanInputPath(raw: string): string {
+  const trimmed = raw.trim()
+  if (trimmed.length >= 2) {
+    const first = trimmed[0]
+    const last = trimmed[trimmed.length - 1]
+    if ((first === '"' && last === '"') || (first === '\'' && last === '\'')) {
+      return trimmed.slice(1, -1).trim()
+    }
+  }
+  return trimmed
+}
+
 export function isLocalPath(path: string): boolean {
   return !path.includes('\0') && !path.startsWith('//') && (path.startsWith('/') || /^[a-z]:[\\/]/i.test(path))
 }
@@ -28,78 +68,254 @@ export function fileName(path: string): string {
   return path.split(/[\\/]/).pop() || path
 }
 
+export function parentDirectory(path: string): string {
+  const idx = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'))
+  if (idx < 0) return ''
+  if (idx === 0) return '/'
+  if (idx === 2 && /^[a-z]:/i.test(path)) return path.slice(0, 3)
+  return path.slice(0, idx)
+}
+
+export function replaceOutputDirectory(outputPath: string, directory: string): string {
+  const cleanDir = directory.trim().replace(/[\\/]+$/, '')
+  if (!cleanDir) return outputPath
+  const sep = cleanDir.includes('\\') && !cleanDir.includes('/') ? '\\' : '/'
+  const name = fileName(outputPath)
+  return `${cleanDir}${sep}${name}`
+}
+
 export function defaultOutput(path: string, container: string): string {
-	const extension = ({ matroska: 'mkv', ipod: 'm4a' } as Record<string, string>)[container] || container
-	const basename = path.split(/[\\/]/).pop() || path
-	const suffix = filepathExtension(basename)
-	const stem = suffix ? basename.slice(0, -suffix.length) : basename
-	return `${path.slice(0, path.length - basename.length)}${stem}_converted.${extension}`
+  const extension = containerExtension(container)
+  const basename = fileName(path)
+  const suffix = filepathExtension(basename)
+  const stem = suffix ? basename.slice(0, -suffix.length) : basename
+  return `${path.slice(0, path.length - basename.length)}${stem}_converted.${extension}`
+}
+
+export function defaultConcatOutput(path: string, container: string): string {
+  const extension = containerExtension(container)
+  const basename = fileName(path)
+  const suffix = filepathExtension(basename)
+  const stem = suffix ? basename.slice(0, -suffix.length) : basename
+  return `${path.slice(0, path.length - basename.length)}${stem}_concat.${extension}`
 }
 
 function filepathExtension(name: string): string {
-	const dot = name.lastIndexOf('.')
-	return dot > 0 ? name.slice(dot) : ''
+  const dot = name.lastIndexOf('.')
+  return dot > 0 ? name.slice(dot) : ''
 }
 
-function pathKey(path: string): string {
+export function pathKey(path: string): string {
   return /^[a-z]:/i.test(path) ? path.replace(/\\/g, '/').toLowerCase() : path
 }
 
-export function incompatibleInput(sources: SourceFile[]): string | null {
-  if (sources.length < 2 || !sources[0].info) return null
-  const layout = (info: MediaInfo): string => JSON.stringify(info.streams.map(stream => [
-    stream.index, stream.type, stream.codec, stream.width || 0, stream.height || 0,
-    stream.frameRate || '', stream.channels || 0, stream.sampleRate || 0,
-  ]))
-  const first = layout(sources[0].info)
-  return sources.slice(1).find(source => source.info && layout(source.info) !== first)?.path ?? null
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '0 B'
+  if (bytes < 1024) return `${Math.round(bytes)} B`
+  if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(1)} KiB`
+  if (bytes < 1024 ** 3) return `${(bytes / 1024 ** 2).toFixed(1)} MiB`
+  return `${(bytes / 1024 ** 3).toFixed(2)} GiB`
 }
 
-export interface FormError { key: MessageKey; path?: string }
+export function middleTruncate(path: string, maxLength = 68): string {
+  if (path.length <= maxLength) return path
+  const name = fileName(path)
+  if (name.length + 6 >= maxLength) {
+    const keepStart = Math.max(8, Math.floor((maxLength - 1) * 0.45))
+    const keepEnd = Math.max(8, maxLength - 1 - keepStart)
+    return `${path.slice(0, keepStart)}…${path.slice(-keepEnd)}`
+  }
+  const sepIndex = path.length - name.length - 1
+  const sep = sepIndex >= 0 ? path[sepIndex] : '/'
+  const prefixBudget = Math.max(6, maxLength - name.length - 2)
+  return `${path.slice(0, prefixBudget)}…${sep}${name}`
+}
+
+type LayoutOptions = Pick<
+  ConversionOptions,
+  'profile' | 'videoStream' | 'audioStreams' | 'cropEnabled' | 'width' | 'height'
+>
+
+function selectedVideoStream(info: MediaInfo, videoStream: number | null) {
+  return info.streams.find(stream => stream.type === 'video' && (videoStream === null || stream.index === videoStream)) ?? null
+}
+
+function selectedAudioCount(info: MediaInfo, audioStreams: readonly number[]): number {
+  if (audioStreams.length > 0) {
+    let count = 0
+    for (const index of audioStreams) {
+      if (info.streams.some(stream => stream.type === 'audio' && stream.index === index)) {
+        count++
+      }
+    }
+    return count
+  }
+  return info.streams.some(stream => stream.type === 'audio') ? 1 : 0
+}
+
+function sameConcatLayout(first: MediaInfo, candidate: MediaInfo, options?: Partial<LayoutOptions>): boolean {
+  const checkVideo = options?.profile ? options.profile.video_encoder.trim() !== '' : true
+  const checkAudio = options?.profile ? options.profile.audio_encoder.trim() !== '' : true
+  const videoStream = options?.videoStream ?? null
+  const audioStreams = options?.audioStreams ?? []
+  const width = Number(options?.width ?? 0) || 0
+  const height = Number(options?.height ?? 0) || 0
+  const cropEnabled = Boolean(options?.cropEnabled)
+
+  if (checkVideo) {
+    const vA = selectedVideoStream(first, videoStream)
+    const vB = selectedVideoStream(candidate, videoStream)
+    if ((vA === null) !== (vB === null)) return false
+    if (vA !== null && vB !== null && width === 0 && height === 0 && !cropEnabled) {
+      if ((vA.width || 0) !== (vB.width || 0) || (vA.height || 0) !== (vB.height || 0)) {
+        return false
+      }
+    }
+  }
+  if (checkAudio) {
+    if (selectedAudioCount(first, audioStreams) !== selectedAudioCount(candidate, audioStreams)) {
+      return false
+    }
+  }
+  return true
+}
+
+export function incompatibleInputs(sources: SourceFile[], options?: Partial<LayoutOptions>): Set<string> {
+  const bad = new Set<string>()
+  if (sources.length < 2 || !sources[0].info) return bad
+  const first = sources[0].info
+  for (const source of sources.slice(1)) {
+    if (source.info && !sameConcatLayout(first, source.info, options)) {
+      bad.add(source.path)
+    }
+  }
+  return bad
+}
+
+export function incompatibleInput(sources: SourceFile[], options?: Partial<LayoutOptions>): string | null {
+  const bad = incompatibleInputs(sources, options)
+  for (const source of sources.slice(1)) {
+    if (bad.has(source.path)) return source.path
+  }
+  return null
+}
+
+function validScaleDimension(value: number): boolean {
+  if (!Number.isInteger(value)) return false
+  if (value === 0 || value === -2) return true
+  return value >= 2 && value % 2 === 0
+}
+
+function validFrameRate(raw: string): boolean {
+  const fps = raw.trim()
+  if (!fps) return true
+  const parts = fps.split('/')
+  if (parts.length === 2) {
+    return /^\d+$/.test(parts[0]) && /^\d+$/.test(parts[1]) && Number(parts[0]) > 0 && Number(parts[1]) > 0
+  }
+  if (parts.length === 1) {
+    return /^\d+(?:\.\d+)?$/.test(fps) && Number.isFinite(Number(fps)) && Number(fps) > 0
+  }
+  return false
+}
+
+export interface FormError {
+  key: MessageKey
+  path?: string
+}
 
 export function validateConversion(sources: SourceFile[], options: ConversionOptions): FormError | null {
   if (!options.profile) return { key: 'invalidProfile' }
   if (!sources.length || sources.some(source => source.state !== 'ready' || !source.info)) return { key: 'invalidPaths' }
   if (options.mode === 'concatenate') {
+    if (options.profile.video_encoder === 'copy' || options.profile.audio_encoder === 'copy') {
+      return { key: 'concatCopyIncompatible' }
+    }
     if (sources.length < 2) return { key: 'concatMinimum' }
-    const path = incompatibleInput(sources)
+    const path = incompatibleInput(sources, options)
     if (path) return { key: 'incompatible', path }
   }
-  const outputs = options.mode === 'concatenate' ? [options.concatOutput] : sources.map(source => source.output)
+  const outputs = options.mode === 'concatenate' ? [options.concatOutput.trim()] : sources.map(source => source.output.trim())
   const inputs = new Set(sources.map(source => pathKey(source.path)))
   const outputKeys = outputs.map(pathKey)
-  if (outputs.some(path => !isLocalPath(path) || inputs.has(pathKey(path))) || new Set(outputKeys).size !== outputKeys.length) return { key: 'invalidOutput' }
-  if (![options.trimStart, options.trimEnd].every(value => Number.isFinite(value) && value >= 0) ||
-    (options.trimEnd !== 0 && options.trimEnd <= options.trimStart) ||
-    sources.some(source => source.info && source.info.durationSeconds > 0 && (options.trimStart >= source.info.durationSeconds || options.trimEnd > source.info.durationSeconds))) return { key: 'invalidTrim' }
-  if (![options.width, options.height].every(value => Number.isInteger(value) && value >= 0) || (options.width === 0) !== (options.height === 0)) return { key: 'invalidDimensions' }
+  if (outputs.some(path => !isLocalPath(path) || inputs.has(pathKey(path))) || new Set(outputKeys).size !== outputKeys.length) {
+    return { key: 'invalidOutput' }
+  }
+  const trimStart = Number(options.trimStart)
+  const trimEnd = Number(options.trimEnd)
+  if (![trimStart, trimEnd].every(value => Number.isFinite(value) && value >= 0) ||
+    (trimEnd !== 0 && trimEnd <= trimStart) ||
+    sources.some(source => source.info && source.info.durationSeconds > 0 && (trimStart >= source.info.durationSeconds || trimEnd > source.info.durationSeconds))) {
+    return { key: 'invalidTrim' }
+  }
+  const width = Number(options.width)
+  const height = Number(options.height)
+  if (options.profile.video_encoder === 'copy') {
+    const hasVideoFilters = options.cropEnabled || width !== 0 || height !== 0 || options.deinterlace || options.frameRate.trim() !== '' || options.subtitleMode === 'burn'
+    if (hasVideoFilters) {
+      return { key: 'copyIncompatibleFilters' }
+    }
+  }
+  if (!validScaleDimension(width) || !validScaleDimension(height) || (width === 0) !== (height === 0) || (width === -2 && height === -2)) {
+    return { key: 'invalidDimensions' }
+  }
   if (options.cropEnabled) {
-    const { x, y, width, height } = options.crop
-    if (![x, y, width, height].every(Number.isInteger) || x < 0 || y < 0 || width <= 0 || height <= 0) return { key: 'invalidDimensions' }
+    const x = Number(options.crop.x)
+    const y = Number(options.crop.y)
+    const cropWidth = Number(options.crop.width)
+    const cropHeight = Number(options.crop.height)
+    if (![x, y, cropWidth, cropHeight].every(Number.isInteger) || x < 0 || y < 0 || cropWidth <= 0 || cropHeight <= 0 || cropWidth % 2 !== 0 || cropHeight % 2 !== 0) {
+      return { key: 'invalidDimensions' }
+    }
     if (sources.some(source => {
       const video = source.info?.streams.find(stream => stream.type === 'video' && (options.videoStream === null || stream.index === options.videoStream))
-      return !video || x + width > (video.width || 0) || y + height > (video.height || 0)
-    })) return { key: 'invalidDimensions' }
+      return !video || cropWidth > (video.width || 0) - x || cropHeight > (video.height || 0) - y
+    })) {
+      return { key: 'invalidDimensions' }
+    }
   }
-  if (options.frameRate && (!/^\d+(?:\.\d+)?(?:\/\d+(?:\.\d+)?)?$/.test(options.frameRate) || !options.frameRate.split('/').every(value => Number.isFinite(Number(value)) && Number(value) > 0))) return { key: 'invalidFPS' }
+  if (!validFrameRate(options.frameRate)) return { key: 'invalidFPS' }
   for (const source of sources) {
     const streams = source.info!.streams
     if ((options.videoStream !== null && !streams.some(stream => stream.type === 'video' && stream.index === options.videoStream)) ||
       options.audioStreams.some(index => !streams.some(stream => stream.type === 'audio' && stream.index === index)) ||
-      (options.subtitleMode !== 'none' && (options.subtitleStream === null || !streams.some(stream => stream.type === 'subtitle' && stream.index === options.subtitleStream)))) return { key: 'missingStream', path: source.path }
+      (options.subtitleMode !== 'none' && (options.subtitleStream === null || !streams.some(stream => stream.type === 'subtitle' && stream.index === options.subtitleStream)))) {
+      return { key: 'missingStream', path: source.path }
+    }
   }
   return null
 }
 
 export function makeSpec(sources: SourceFile[], options: ConversionOptions): JobSpec {
+  const rawProfile = options.profile!
+  const profile: Profile = {
+    ...rawProfile,
+    video_options: rawProfile.video_encoder && rawProfile.video_encoder !== 'copy' ? { ...(rawProfile.video_options || {}) } : {},
+    audio_options: rawProfile.audio_encoder && rawProfile.audio_encoder !== 'copy' ? { ...(rawProfile.audio_options || {}) } : {},
+  }
   return {
     inputs: sources.map(source => source.path),
-    outputPath: options.mode === 'concatenate' ? options.concatOutput : sources[0].output,
-    mode: options.mode, overwriteConfirmed: false, profile: options.profile!, videoStream: options.videoStream,
-    audioStreams: [...options.audioStreams], subtitleStream: options.subtitleMode === 'none' ? null : options.subtitleStream,
-    subtitleMode: options.subtitleMode, trimStart: Math.round(options.trimStart * 1e9), trimEnd: Math.round(options.trimEnd * 1e9),
-    crop: options.cropEnabled ? { ...options.crop } : null, width: options.width, height: options.height,
-    frameRate: options.frameRate, deinterlace: options.deinterlace, hardwareDecode: options.hardwareDecode,
+    outputPath: (options.mode === 'concatenate' ? options.concatOutput : sources[0].output).trim(),
+    mode: options.mode,
+    overwriteConfirmed: false,
+    profile,
+    videoStream: options.videoStream,
+    audioStreams: [...options.audioStreams],
+    subtitleStream: options.subtitleMode === 'none' ? null : options.subtitleStream,
+    subtitleMode: options.subtitleMode,
+    trimStart: Math.round((Number(options.trimStart) || 0) * 1e9),
+    trimEnd: Math.round((Number(options.trimEnd) || 0) * 1e9),
+    crop: options.cropEnabled ? {
+      x: Number(options.crop.x) || 0,
+      y: Number(options.crop.y) || 0,
+      width: Number(options.crop.width) || 0,
+      height: Number(options.crop.height) || 0,
+    } : null,
+    width: Number(options.width) || 0,
+    height: Number(options.height) || 0,
+    frameRate: options.frameRate.trim(),
+    deinterlace: options.deinterlace,
+    hardwareDecode: options.hardwareDecode,
     encoderOptions: {},
   }
 }

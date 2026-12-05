@@ -1,17 +1,52 @@
 <script lang="ts">
-  import { onMount } from 'svelte'
+  import { onMount, tick } from 'svelte'
+  import { flip } from 'svelte/animate'
+  import { fade } from 'svelte/transition'
   import { api, errorText, subscribeFiles, subscribeJobs } from '../lib/api'
   import { translator } from '../lib/i18n'
   import { parseEncoderOptions } from '../lib/encoder-options'
-  import { defaultOutput, fileName, formatTime, isLocalPath, makeSpec, progressPercent, validateConversion } from '../lib/queue'
+  import {
+    cleanInputPath,
+    defaultConcatOutput,
+    defaultOutput,
+    fileName,
+    formatBytes,
+    formatTime,
+    incompatibleInputs,
+    isLocalPath,
+    makeSpec,
+    middleTruncate,
+    parentDirectory,
+    pathKey,
+    progressPercent,
+    replaceOutputDirectory,
+    validateConversion,
+  } from '../lib/queue'
   import type { ConversionOptions } from '../lib/queue'
-  import type { Job, JobSpec, Locale, MediaStream, Profile, SourceFile } from '../lib/types'
-  import { concatSubtitleModesAllowed, hardwareBackends, subtitleSupported, supportedProfile } from '../lib/capabilities'
+  import type { Job, JobSpec, JobState, JobsSummary, Locale, MediaStream, Profile, Progress, SourceFile, ToastKind } from '../lib/types'
+  import {
+    concatSubtitleModesAllowed,
+    encoderFamily,
+    formatBackendName,
+    formatEncoderLabel,
+    hardwareBackends,
+    isHardwareEncoder,
+    subtitleSupported,
+    supportedProfile,
+  } from '../lib/capabilities'
   import type { Capabilities } from '../lib/capabilities'
 
   export let locale: Locale
   export let configurationRevision = 0
   export let blocked = false
+  export let isVisible = true
+  export let sleepStatusError = ''
+  export let onJobsSummary: ((summary: JobsSummary) => void) | undefined = undefined
+  export let onToast: ((kind: ToastKind, message: string) => void) | undefined = undefined
+  export let onFilesDropped: ((count: number) => void) | undefined = undefined
+
+  type OverwriteDecision = 'replace' | 'replaceAll' | 'skip' | 'cancel'
+
   let sources: SourceFile[] = []
   let jobs: Job[] = []
   let profiles: Profile[] = []
@@ -29,11 +64,15 @@
   let pathText = ''
   let enqueueing = false
   let starting = false
-  let busyJobs: string[] = []
+  let clearingFinished = false
+  let cancellingAll = false
+  let deletingProfile = false
+  let busyJobs = new Set<string>()
+  let cancellingJobs = new Set<string>()
+  let retriedJobIds = new Set<string>()
   let profileName = ''
   let videoOptionsText = ''
   let audioOptionsText = ''
-  $: if (configurationRevision > 0) void loadProfiles()
   let savingProfile = false
   let mode: JobSpec['mode'] = 'individual'
   let concatOutput = ''
@@ -50,311 +89,1499 @@
   let frameRate = ''
   let deinterlace = false
   let hardwareDecode = 'auto'
+  let openStreams = false
+  let openFilters = false
+  let openOptions = false
+  let sleepWarningDismissed = false
+  let overwritePrompt: { path: string; remaining: number; resolve: (decision: OverwriteDecision) => void } | null = null
+  let overwriteDialogEl: HTMLDivElement | null = null
+
   let live = true
-  let changedDuringLoad = new Set<string>()
+  let reducedMotion = false
+  let loadQueueGen = 0
+  let loadProfilesGen = 0
+  let nextProbeToken = 0
+  let prevConfigurationRevision = configurationRevision
+  let bufferedJobs = new Map<string, Job>()
+  let bufferedProgress = new Map<string, Progress>()
+  let pendingProgress = new Map<string, Progress>()
+  let progressFrame: number | null = null
+  let pendingDrops: string[] = []
+  let lastSummaryKey = ''
+
+  const hasDeleteProfile = typeof api.deleteProfile === 'function'
+  const hasRetryJob = typeof api.retryJob === 'function'
+  const hasCancelAll = typeof api.cancelAllJobs === 'function'
+  const hasClearFinished = typeof api.clearFinishedJobs === 'function'
+  const hasSelectOutputDir = typeof api.selectOutputDirectory === 'function'
+  const hasSelectOutputFile = typeof api.selectOutputFile === 'function'
+  const hasRevealInFolder = typeof api.revealInFolder === 'function'
+
+  $: if (configurationRevision > 0 && configurationRevision !== prevConfigurationRevision) {
+    prevConfigurationRevision = configurationRevision
+    void loadProfiles()
+  }
+
+  $: if (!sleepStatusError) sleepWarningDismissed = false
 
   $: t = translator(locale)
-	function displayProfileName(item: Profile): string {
-		const key = ({
-			'mp4-h264-aac': 'presetH264',
-			'mp4-hevc-aac': 'presetHevc',
-			'webm-vp9-opus': 'presetVp9',
-			'audio-mp3': 'presetMp3',
-			'audio-aac': 'presetAac',
-			'audio-flac': 'presetFlac',
-		} as const)[item.id]
-		return key ? t(key) : item.name
-	}
+
+  function displayProfileName(item: Profile): string {
+    const key = ({
+      'mp4-h264-aac': 'presetH264',
+      'mp4-hevc-aac': 'presetHevc',
+      'webm-vp9-opus': 'presetVp9',
+      'audio-mp3': 'presetMp3',
+      'audio-aac': 'presetAac',
+      'audio-flac': 'presetFlac',
+    } as const)[item.id]
+    return key ? t(key) : item.name
+  }
+
+  function stateRank(state: JobState): number {
+    switch (state) {
+      case 'queued': return 0
+      case 'probing': return 1
+      case 'running': return 2
+      default: return 3
+    }
+  }
+
+  function isTerminalState(state: JobState): boolean {
+    return state === 'completed' || state === 'failed' || state === 'cancelled'
+  }
+
+  function mergeJob(existing: Job | undefined, incoming: Job, allowRetryReset = false): Job {
+    if (!existing) return incoming
+    if (allowRetryReset && (existing.state === 'failed' || existing.state === 'cancelled')) {
+      return incoming
+    }
+    if (isTerminalState(existing.state)) {
+      return existing
+    }
+    if (stateRank(incoming.state) < stateRank(existing.state)) {
+      return existing
+    }
+    return incoming
+  }
+
+  function generateProfileId(): string {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return `custom-${crypto.randomUUID()}`
+    }
+    const bytes = new Uint8Array(16)
+    if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+      crypto.getRandomValues(bytes)
+    } else {
+      for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256)
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40
+    bytes[8] = (bytes[8] & 0x3f) | 0x80
+    const hex = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
+    return `custom-${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+  }
+
+  function scheduleProgressFlush() {
+    if (progressFrame !== null) return
+    const flush = () => {
+      progressFrame = null
+      if (!live || pendingProgress.size === 0) return
+      const batch = pendingProgress
+      pendingProgress = new Map()
+      let changed = false
+      const next = jobs.map(item => {
+        const update = batch.get(item.id)
+        if (!update || item.state !== 'running') return item
+        changed = true
+        return { ...item, progress: update }
+      })
+      if (changed) jobs = next
+    }
+    if (typeof requestAnimationFrame === 'function') {
+      progressFrame = requestAnimationFrame(flush)
+    } else {
+      progressFrame = window.setTimeout(flush, 16) as unknown as number
+    }
+  }
+
+  function formatOptionsMap(map: Record<string, string> | undefined): string {
+    return Object.entries(map || {}).map(([key, value]) => `${key}=${value}`).join('\n')
+  }
+
+  function countOptionLines(text: string): number {
+    return text.split(/\r?\n/).filter(line => line.trim().length > 0).length
+  }
+
   $: profile = draftProfile || profiles.find(item => item.id === profileID)
+  $: readySources = sources.filter(source => source.state === 'ready' && source.info)
   $: streamList = sources.find(source => source.info)?.info?.streams ?? []
-  $: options = { mode, profile, videoStream, audioStreams, subtitleStream, subtitleMode, trimStart, trimEnd, cropEnabled, crop, width, height, frameRate, deinterlace, hardwareDecode, concatOutput } satisfies ConversionOptions
+  $: options = {
+    mode, profile, videoStream, audioStreams, subtitleStream, subtitleMode,
+    trimStart, trimEnd, cropEnabled, crop, width, height, frameRate, deinterlace, hardwareDecode, concatOutput,
+  } satisfies ConversionOptions
   $: ready = sources.length > 0 && sources.every(source => source.state === 'ready')
   $: supportedSetup = !!profile && !!capabilities && supportedProfile(profile, capabilities)
-  $: queued = jobs.filter(job => job.state === 'queued').length
-  $: videoEncoders = capabilities ? ['', ...capabilities.videoEncoders.map(encoder => encoder.name)] : []
-  $: audioEncoders = capabilities ? ['', ...capabilities.audioEncoders.map(encoder => encoder.name)] : []
+  $: queuedCount = jobs.filter(job => job.state === 'queued').length
+  $: activeCount = jobs.filter(job => job.state === 'running' || job.state === 'probing').length
+  $: finishedCount = jobs.filter(job => isTerminalState(job.state)).length
+  $: hwVideoEncoders = capabilities ? capabilities.videoEncoders.filter(encoder => encoder.hardware) : []
+  $: swVideoEncoders = capabilities ? capabilities.videoEncoders.filter(encoder => !encoder.hardware) : []
+  $: hwAudioEncoders = capabilities ? capabilities.audioEncoders.filter(encoder => encoder.hardware) : []
+  $: swAudioEncoders = capabilities ? capabilities.audioEncoders.filter(encoder => !encoder.hardware) : []
+  $: videoEncoderNames = capabilities ? ['', 'copy', ...capabilities.videoEncoders.map(encoder => encoder.name)] : []
+  $: audioEncoderNames = capabilities ? ['', 'copy', ...capabilities.audioEncoders.map(encoder => encoder.name)] : []
   $: containers = capabilities?.containers ?? []
-  $: decoderBackends = capabilities ? hardwareBackends(sources, videoStream, capabilities) : []
+  $: decoderBackends = capabilities ? hardwareBackends(readySources, videoStream, capabilities) : []
   $: concatSubtitleAllowed = concatSubtitleModesAllowed(mode, capabilities)
-  $: subtitleCopyAllowed = concatSubtitleAllowed && subtitleSupported(sources, subtitleStream, capabilities?.subtitleCopy[profile?.container || ''] ?? [])
-  $: subtitleBurnAllowed = concatSubtitleAllowed && !!profile?.video_encoder && subtitleSupported(sources, subtitleStream, capabilities?.subtitleBurn ?? [])
+  $: subtitleCopyAllowed = concatSubtitleAllowed && subtitleSupported(readySources, subtitleStream, capabilities?.subtitleCopy[profile?.container || ''] ?? [])
+  $: subtitleBurnAllowed = concatSubtitleAllowed && !!profile?.video_encoder && profile.video_encoder !== 'copy' && subtitleSupported(readySources, subtitleStream, capabilities?.subtitleBurn ?? [])
+  $: incompatiblePaths = mode === 'concatenate' ? incompatibleInputs(sources, options) : new Set<string>()
+  $: allAudioOnly = ready && readySources.length > 0 && readySources.every(source => !source.info?.streams.some(stream => stream.type === 'video'))
+  $: videoCopySelected = profile?.video_encoder === 'copy'
+  $: isCustomDeletable = hasDeleteProfile && !draftProfile && profileID.startsWith('custom-')
+
+  $: activeStreamsCount =
+    (videoStream !== null ? 1 : 0) +
+    audioStreams.length +
+    (subtitleMode !== 'none' && subtitleStream !== null ? 1 : 0)
+  $: activeFiltersCount =
+    (Number(trimStart) > 0 ? 1 : 0) +
+    (Number(trimEnd) > 0 ? 1 : 0) +
+    (cropEnabled ? 1 : 0) +
+    (Number(width) !== 0 || Number(height) !== 0 ? 1 : 0) +
+    (frameRate.trim() ? 1 : 0) +
+    (deinterlace ? 1 : 0)
+  $: activeOptionsCount =
+    (profile?.video_encoder && profile.video_encoder !== 'copy' ? countOptionLines(videoOptionsText) : 0) +
+    (profile?.audio_encoder && profile.audio_encoder !== 'copy' ? countOptionLines(audioOptionsText) : 0)
+
+  // Prune stale stream selections whenever inspected streamList changes
+  $: if (ready && sources.length > 0) {
+    if (videoStream !== null && !streamList.some(stream => stream.type === 'video' && stream.index === videoStream)) {
+      videoStream = null
+    }
+    if (audioStreams.length > 0) {
+      const validAudio = audioStreams.filter(index => streamList.some(stream => stream.type === 'audio' && stream.index === index))
+      if (validAudio.length !== audioStreams.length) audioStreams = validAudio
+    }
+    if (subtitleStream !== null && !streamList.some(stream => stream.type === 'subtitle' && stream.index === subtitleStream)) {
+      subtitleStream = null
+      subtitleMode = 'none'
+    }
+  }
+
+  // Keep subtitleMode valid whenever container, encoder, mode, or subtitle stream changes
+  $: if (sources.length === 0 || ready) {
+    if (subtitleMode === 'copy' && !subtitleCopyAllowed) subtitleMode = 'none'
+    if (subtitleMode === 'burn' && !subtitleBurnAllowed) subtitleMode = 'none'
+  }
+
+  // Auto-populate concatOutput from first source
+  $: if (sources.length > 0 && !concatOutput && profile?.container) {
+    concatOutput = defaultConcatOutput(sources[0].path, profile.container)
+  }
+
+  // Report live queue summary to App shell (tab badge & window title)
+  $: {
+    const runningWithDuration = jobs.filter(item => item.state === 'running' && (item.progress?.totalDuration || 0) > 0)
+    const avgProgress = runningWithDuration.length > 0
+      ? runningWithDuration.reduce((sum, item) => sum + progressPercent(item.progress.outTime, item.progress.totalDuration), 0) / runningWithDuration.length
+      : null
+    const rounded = avgProgress === null ? null : Math.round(avgProgress)
+    const summaryKey = `${activeCount}:${queuedCount}:${rounded}`
+    if (onJobsSummary && summaryKey !== lastSummaryKey) {
+      lastSummaryKey = summaryKey
+      onJobsSummary({ active: activeCount, queued: queuedCount, progressPercent: rounded })
+    }
+  }
 
   onMount(() => {
     live = true
-    const stopJobs = subscribeJobs(job => {
-      if (loading) changedDuringLoad.add(job.id)
-      jobs = jobs.some(item => item.id === job.id) ? jobs.map(item => item.id === job.id ? job : item) : [...jobs, job]
+    const motionQuery = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(prefers-reduced-motion: reduce)')
+      : null
+    reducedMotion = motionQuery?.matches ?? false
+    const onMotionChange = (event: MediaQueryListEvent) => { reducedMotion = event.matches }
+    motionQuery?.addEventListener('change', onMotionChange)
+
+    const stopJobs = subscribeJobs(incoming => {
+      if (loading) {
+        const allowRetry = retriedJobIds.has(incoming.id)
+        if (allowRetry && !isTerminalState(incoming.state)) {
+          retriedJobIds = new Set([...retriedJobIds].filter(id => id !== incoming.id))
+        }
+        bufferedJobs.set(incoming.id, mergeJob(bufferedJobs.get(incoming.id), incoming, allowRetry))
+        return
+      }
+      const allowRetry = retriedJobIds.has(incoming.id)
+      if (allowRetry && !isTerminalState(incoming.state)) {
+        retriedJobIds = new Set([...retriedJobIds].filter(id => id !== incoming.id))
+      }
+      if (isTerminalState(incoming.state) && cancellingJobs.has(incoming.id)) {
+        cancellingJobs = new Set([...cancellingJobs].filter(id => id !== incoming.id))
+      }
+      jobs = jobs.some(item => item.id === incoming.id)
+        ? jobs.map(item => item.id === incoming.id ? mergeJob(item, incoming, allowRetry) : item)
+        : [...jobs, incoming]
     }, (id, progress) => {
-      if (loading) changedDuringLoad.add(id)
-      jobs = jobs.map(job => job.id === id ? { ...job, progress } : job)
+      if (loading) {
+        bufferedProgress.set(id, progress)
+        return
+      }
+      pendingProgress.set(id, progress)
+      scheduleProgressFlush()
     })
-    const stopFiles = subscribeFiles(paths => { void addPaths(paths) })
+
+    const stopFiles = subscribeFiles(paths => {
+      if (blocked || !Array.isArray(paths) || paths.length === 0) return
+      void addPaths(paths, true)
+    })
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!isVisible) return
+      if (event.key === 'Escape') {
+        if (overwritePrompt) {
+          event.preventDefault()
+          resolveOverwrite('cancel')
+        } else if (pathEditor) {
+          event.preventDefault()
+          pathEditor = false
+        }
+        return
+      }
+      if (overwritePrompt) return
+      const mod = event.metaKey || event.ctrlKey
+      if (mod && event.key.toLowerCase() === 'o') {
+        if (!blocked && !picking && !enqueueing) {
+          event.preventDefault()
+          void openFiles()
+        }
+      } else if (mod && event.key === 'Enter') {
+        if (!blocked && !profilesLoading && ready && supportedSetup && !enqueueing) {
+          event.preventDefault()
+          void enqueue(true)
+        }
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+
     void loadQueue()
     void loadProfiles()
-    return () => { live = false; stopJobs(); stopFiles() }
+
+    return () => {
+      live = false
+      if (progressFrame !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(progressFrame)
+      }
+      motionQuery?.removeEventListener('change', onMotionChange)
+      window.removeEventListener('keydown', onKeyDown)
+      stopJobs()
+      stopFiles()
+    }
   })
 
+  function resetSourceScopedSelections() {
+    videoStream = null
+    audioStreams = []
+    subtitleStream = null
+    subtitleMode = 'none'
+    concatOutput = ''
+    trimStart = 0
+    trimEnd = 0
+    cropEnabled = false
+    crop = { x: 0, y: 0, width: 0, height: 0 }
+  }
+
+  function resetFilters() {
+    trimStart = 0
+    trimEnd = 0
+    cropEnabled = false
+    crop = { x: 0, y: 0, width: 0, height: 0 }
+    width = 0
+    height = 0
+    frameRate = ''
+    deinterlace = false
+  }
+
   async function loadQueue() {
-    loading = true; loadError = ''; changedDuringLoad = new Set()
+    const gen = ++loadQueueGen
+    loading = true
+    loadError = ''
+    bufferedJobs = new Map()
+    bufferedProgress = new Map()
     try {
       const loaded = await api.getJobs()
-      if (live) jobs = [...loaded.filter(job => !changedDuringLoad.has(job.id)), ...jobs.filter(job => changedDuringLoad.has(job.id))]
-    } catch (cause) { if (live) loadError = errorText(cause) }
-    finally { if (live) loading = false }
+      if (!live || gen !== loadQueueGen) return
+      const seen = new Set<string>()
+      const merged: Job[] = loaded.map(item => {
+        seen.add(item.id)
+        let current = item
+        const buffered = bufferedJobs.get(item.id)
+        if (buffered) current = mergeJob(current, buffered)
+        const prog = bufferedProgress.get(item.id)
+        if (prog && current.state === 'running') current = { ...current, progress: prog }
+        return current
+      })
+      for (const [id, buffered] of bufferedJobs) {
+        if (seen.has(id)) continue
+        const prog = bufferedProgress.get(id)
+        merged.push(prog && buffered.state === 'running' ? { ...buffered, progress: prog } : buffered)
+      }
+      jobs = merged
+    } catch (cause) {
+      if (live && gen === loadQueueGen) loadError = errorText(cause)
+    } finally {
+      if (live && gen === loadQueueGen) {
+        loading = false
+        bufferedJobs = new Map()
+        bufferedProgress = new Map()
+      }
+    }
+  }
+
+  function seedFallbackProfile(detected: Capabilities): Profile | null {
+    const container = detected.containers[0]
+    if (!container) return null
+    const video = detected.videoEncoders[0]?.name ?? ''
+    const audio = detected.audioEncoders[0]?.name ?? ''
+    if (!video && !audio) return null
+    return {
+      id: '',
+      name: t('customSetup'),
+      container,
+      video_encoder: video,
+      audio_encoder: audio,
+      video_options: {},
+      audio_options: {},
+    }
   }
 
   async function loadProfiles() {
-    profilesLoading = true; profileError = ''
+    const gen = ++loadProfilesGen
+    profilesLoading = true
+    profileError = ''
     const selected = profile
     try {
       const [loaded, detected] = await Promise.all([api.listProfiles(), api.getCapabilities()])
-      if (!live) return
+      if (!live || gen !== loadProfilesGen) return
       capabilities = detected
       profiles = loaded.filter(item => supportedProfile(item, detected))
       if (selected && !supportedProfile(selected, detected)) {
-        draftProfile = selected; profileID = ''; profileError = t('profileUnavailable')
-      } else if (!selected) chooseProfile(profiles[0]?.id ?? '')
-    } catch (cause) { if (live) { profileError = errorText(cause); capabilities = null; profiles = []; draftProfile = selected || null; profileID = '' } }
-    finally { if (live) profilesLoading = false }
+        draftProfile = selected
+        profileID = ''
+        profileError = t('profileUnavailable')
+      } else if (selected) {
+        const matched = selected.id ? profiles.find(item => item.id === selected.id) : undefined
+        if (matched) {
+          profileID = matched.id
+          draftProfile = null
+        }
+        profileError = ''
+      } else if (profiles.length > 0) {
+        chooseProfile(profiles[0].id)
+      } else {
+        const fallback = seedFallbackProfile(detected)
+        if (fallback) chooseProfile('', fallback)
+        else {
+          profileID = ''
+          draftProfile = null
+        }
+      }
+    } catch (cause) {
+      if (live && gen === loadProfilesGen) {
+        profileError = errorText(cause)
+        capabilities = null
+        profiles = []
+        draftProfile = selected || null
+        profileID = ''
+      }
+    } finally {
+      if (live && gen === loadProfilesGen) profilesLoading = false
+    }
   }
 
-  function chooseProfile(id: string, override?: Profile) {
+  function chooseProfile(id: string, override?: Profile, preserveOptions = { video: false, audio: false }) {
     const previous = profile
     const next = override || profiles.find(item => item.id === id)
     profileID = id
     draftProfile = override || null
     if (!next) return
     if (capabilities && supportedProfile(next, capabilities)) profileError = ''
-    videoOptionsText = Object.entries(next.video_options || {}).map(([key, value]) => `${key}=${value}`).join('\n')
-    audioOptionsText = Object.entries(next.audio_options || {}).map(([key, value]) => `${key}=${value}`).join('\n')
-    sources = sources.map(source => !source.output || (previous && source.output === defaultOutput(source.path, previous.container))
-      ? { ...source, output: defaultOutput(source.path, next.container) } : source)
-    if (!next.video_encoder) { videoStream = null; subtitleMode = 'none'; subtitleStream = null; cropEnabled = false; width = 0; height = 0; frameRate = ''; deinterlace = false }
+    if (!preserveOptions.video) {
+      videoOptionsText = next.video_encoder && next.video_encoder !== 'copy' ? formatOptionsMap(next.video_options) : ''
+    }
+    if (!preserveOptions.audio) {
+      audioOptionsText = next.audio_encoder && next.audio_encoder !== 'copy' ? formatOptionsMap(next.audio_options) : ''
+    }
+    sources = sources.map(source =>
+      !source.output || (previous && source.output === defaultOutput(source.path, previous.container))
+        ? { ...source, output: defaultOutput(source.path, next.container) }
+        : source
+    )
+    if (sources.length > 0 && (!concatOutput || (previous && concatOutput === defaultConcatOutput(sources[0].path, previous.container)))) {
+      concatOutput = defaultConcatOutput(sources[0].path, next.container)
+    }
+    if (!next.video_encoder) {
+      videoStream = null
+      subtitleMode = 'none'
+      subtitleStream = null
+      cropEnabled = false
+      width = 0
+      height = 0
+      frameRate = ''
+      deinterlace = false
+    } else if (next.video_encoder === 'copy') {
+      cropEnabled = false
+      width = 0
+      height = 0
+      frameRate = ''
+      deinterlace = false
+      if (subtitleMode === 'burn') subtitleMode = 'none'
+    }
     if (!next.audio_encoder) audioStreams = []
   }
 
   function chooseCapability(field: 'container' | 'video_encoder' | 'audio_encoder', value: string) {
-    if (profile) chooseProfile('', { ...profile, [field]: value, id: '', name: t('customSetup') })
+    if (!profile) return
+    const currentVideoOpts = profile.video_encoder && profile.video_encoder !== 'copy'
+      ? (parseEncoderOptions(videoOptionsText) ?? profile.video_options)
+      : {}
+    const currentAudioOpts = profile.audio_encoder && profile.audio_encoder !== 'copy'
+      ? (parseEncoderOptions(audioOptionsText) ?? profile.audio_options)
+      : {}
+
+    if (field === 'container') {
+      chooseProfile('', {
+        ...profile,
+        container: value,
+        id: '',
+        name: t('customSetup'),
+        video_options: currentVideoOpts,
+        audio_options: currentAudioOpts,
+      }, { video: true, audio: true })
+      return
+    }
+
+    if (field === 'video_encoder') {
+      const sameFamily = encoderFamily(profile.video_encoder) === encoderFamily(value)
+      const clearVideo = !value || value === 'copy' || !sameFamily
+      chooseProfile('', {
+        ...profile,
+        video_encoder: value,
+        id: '',
+        name: t('customSetup'),
+        video_options: clearVideo ? {} : currentVideoOpts,
+        audio_options: currentAudioOpts,
+      }, { video: !clearVideo, audio: true })
+      return
+    }
+
+    const sameFamily = encoderFamily(profile.audio_encoder) === encoderFamily(value)
+    const clearAudio = !value || value === 'copy' || !sameFamily
+    chooseProfile('', {
+      ...profile,
+      audio_encoder: value,
+      id: '',
+      name: t('customSetup'),
+      video_options: currentVideoOpts,
+      audio_options: clearAudio ? {} : currentAudioOpts,
+    }, { video: true, audio: !clearAudio })
   }
 
   async function openFiles() {
-    picking = true; error = ''
-    try { await addPaths(await api.selectFiles()) }
-    catch (cause) { pathEditor = true; error = `${t('filePickerError')} ${errorText(cause)}` }
-    finally { picking = false }
-  }
-
-  async function inspect(path: string) {
-    sources = sources.map(source => source.path === path ? { ...source, state: 'probing', error: '' } : source)
+    if (blocked || picking || enqueueing) return
+    picking = true
+    error = ''
     try {
-      const info = await api.probeFile(path)
-      if (live) sources = sources.map(source => source.path === path ? { ...source, state: 'ready', info } : source)
+      const selected = await api.selectFiles()
+      if (Array.isArray(selected) && selected.length > 0) {
+        await addPaths(selected)
+      }
     } catch (cause) {
-      if (live) sources = sources.map(source => source.path === path ? { ...source, state: 'error', error: errorText(cause) } : source)
+      pathEditor = true
+      error = `${t('filePickerError')} ${errorText(cause)}`
+    } finally {
+      picking = false
     }
   }
 
-  async function addPaths(paths: string[]) {
-    if (enqueueing) return
-    const cleaned = paths.map(path => path.trim()).filter(Boolean)
+  async function inspect(path: string, token?: number) {
+    const existing = sources.find(source => source.path === path)
+    if (!existing) return
+    const activeToken = token ?? ++nextProbeToken
+    sources = sources.map(source =>
+      source.path === path ? { ...source, state: 'probing', error: '', probeToken: activeToken } : source
+    )
+    try {
+      const info = await api.probeFile(path)
+      if (!live) return
+      sources = sources.map(source =>
+        source.path === path && source.probeToken === activeToken ? { ...source, state: 'ready', info } : source
+      )
+    } catch (cause) {
+      if (!live) return
+      sources = sources.map(source =>
+        source.path === path && source.probeToken === activeToken ? { ...source, state: 'error', error: errorText(cause) } : source
+      )
+    }
+  }
+
+  async function probeWithConcurrency(entries: Array<{ path: string; token: number }>, limit = 4) {
+    let cursor = 0
+    const workers = Array.from({ length: Math.min(limit, entries.length) }, async () => {
+      while (cursor < entries.length && live) {
+        const entry = entries[cursor++]
+        await inspect(entry.path, entry.token)
+      }
+    })
+    await Promise.all(workers)
+  }
+
+  async function addPaths(paths: string[], fromDrop = false) {
+    if (!Array.isArray(paths) || blocked) return
+    if (enqueueing) {
+      pendingDrops = [...pendingDrops, ...paths]
+      return
+    }
+    const cleaned = paths.map(cleanInputPath).filter(Boolean)
     if (!cleaned.length) return
-    if (cleaned.some(path => !isLocalPath(path))) { error = t('invalidPaths'); return }
-    const added = [...new Set(cleaned)].filter(path => !sources.some(source => source.path === path))
-    sources = [...sources, ...added.map(path => ({ path, state: 'probing' as const, output: profile ? defaultOutput(path, profile.container) : '' }))]
-    pathText = ''; pathEditor = false; error = ''; notice = ''
-    await Promise.all(added.map(inspect))
+    if (cleaned.some(path => !isLocalPath(path))) {
+      error = t('invalidPaths')
+      return
+    }
+    const existingKeys = new Set(sources.map(source => pathKey(source.path)))
+    const added: Array<{ path: string; token: number }> = []
+    for (const path of cleaned) {
+      const key = pathKey(path)
+      if (existingKeys.has(key)) continue
+      existingKeys.add(key)
+      added.push({ path, token: ++nextProbeToken })
+    }
+    if (!added.length) {
+      pathText = ''
+      pathEditor = false
+      return
+    }
+    const newEntries: SourceFile[] = added.map(({ path, token }) => ({
+      path,
+      state: 'probing',
+      output: profile ? defaultOutput(path, profile.container) : '',
+      probeToken: token,
+    }))
+    sources = [...sources, ...newEntries]
+    if (!concatOutput && profile?.container && sources.length > 0) {
+      concatOutput = defaultConcatOutput(sources[0].path, profile.container)
+    }
+    pathText = ''
+    pathEditor = false
+    error = ''
+    notice = ''
+    if (fromDrop) onFilesDropped?.(added.length)
+    await probeWithConcurrency(added, 4)
+  }
+
+  function removeSource(path: string) {
+    sources = sources.filter(item => item.path !== path)
+    if (sources.length === 0) resetSourceScopedSelections()
+  }
+
+  function clearAllSources() {
+    if (enqueueing) return
+    sources = []
+    resetSourceScopedSelections()
+    error = ''
+    notice = ''
   }
 
   function moveSource(index: number, direction: number) {
+    const target = index + direction
+    if (target < 0 || target >= sources.length) return
     const next = [...sources]
-    ;[next[index], next[index + direction]] = [next[index + direction], next[index]]
+    ;[next[index], next[target]] = [next[target], next[index]]
     sources = next
   }
 
-  function streamLabel(stream: MediaStream): string {
-    return `#${stream.index} ${stream.codec}${stream.language ? ` (${stream.language})` : ''}${stream.width ? ` · ${stream.width}×${stream.height}` : ''}${stream.frameRate ? ` · ${stream.frameRate} fps` : ''}${stream.channels ? ` · ${stream.channels} ${t('channels')}` : ''}${stream.sampleRate ? ` · ${stream.sampleRate} Hz` : ''}`
+  async function chooseBatchOutputDirectory() {
+    if (!hasSelectOutputDir || enqueueing) return
+    try {
+      const dir = await api.selectOutputDirectory()
+      if (!dir) return
+      sources = sources.map(source => ({
+        ...source,
+        output: replaceOutputDirectory(source.output || defaultOutput(source.path, profile?.container || 'mp4'), dir),
+      }))
+      if (concatOutput) concatOutput = replaceOutputDirectory(concatOutput, dir)
+    } catch (cause) {
+      error = errorText(cause)
+    }
   }
 
-  async function enqueue() {
+  async function browseSourceOutput(source: SourceFile) {
+    if (!hasSelectOutputFile || enqueueing) return
+    const current = source.output || defaultOutput(source.path, profile?.container || 'mp4')
+    try {
+      const chosen = await api.selectOutputFile(parentDirectory(current), fileName(current))
+      if (!chosen) return
+      sources = sources.map(item => item.path === source.path ? { ...item, output: chosen } : item)
+    } catch (cause) {
+      error = errorText(cause)
+    }
+  }
+
+  async function browseConcatOutput() {
+    if (!hasSelectOutputFile || enqueueing) return
+    const fallback = sources[0] ? defaultConcatOutput(sources[0].path, profile?.container || 'mp4') : ''
+    const current = concatOutput || fallback
+    try {
+      const chosen = await api.selectOutputFile(parentDirectory(current), fileName(current))
+      if (chosen) concatOutput = chosen
+    } catch (cause) {
+      error = errorText(cause)
+    }
+  }
+
+  function streamLabel(stream: MediaStream): string {
+    const sample = stream.sampleRate !== undefined && stream.sampleRate !== '' && Number(stream.sampleRate) > 0
+      ? ` · ${stream.sampleRate} Hz`
+      : ''
+    return `#${stream.index} ${stream.codec}${stream.language ? ` (${stream.language})` : ''}${stream.width ? ` · ${stream.width}×${stream.height}` : ''}${stream.frameRate ? ` · ${stream.frameRate} fps` : ''}${stream.channels ? ` · ${stream.channels} ${t('channels')}` : ''}${sample}`
+  }
+
+  function askOverwrite(path: string, remaining: number): Promise<OverwriteDecision> {
+    return new Promise(resolve => {
+      overwritePrompt = { path, remaining, resolve }
+      void tick().then(() => { overwriteDialogEl?.focus() })
+    })
+  }
+
+  function resolveOverwrite(decision: OverwriteDecision) {
+    const activePrompt = overwritePrompt
+    overwritePrompt = null
+    activePrompt?.resolve(decision)
+  }
+
+  function preventWheelNumber(event: WheelEvent) {
+    if (document.activeElement === event.currentTarget) {
+      event.preventDefault()
+    }
+  }
+
+  async function enqueue(autoStart = false) {
     if (blocked || enqueueing || profilesLoading) return
-    error = ''; notice = ''
-    const videoOptions = parseEncoderOptions(videoOptionsText)
-    const audioOptions = parseEncoderOptions(audioOptionsText)
-    if (!videoOptions || !audioOptions) { error = t('invalidEncoderOptions'); return }
-    const snapshotOptions = { ...options, profile: profile ? { ...profile, video_options: videoOptions, audio_options: audioOptions } : undefined }
+    error = ''
+    notice = ''
+    const hasVideoEnc = !!profile?.video_encoder && profile.video_encoder !== 'copy'
+    const hasAudioEnc = !!profile?.audio_encoder && profile.audio_encoder !== 'copy'
+    const videoOptions = hasVideoEnc ? parseEncoderOptions(videoOptionsText) : {}
+    const audioOptions = hasAudioEnc ? parseEncoderOptions(audioOptionsText) : {}
+    if (!videoOptions || !audioOptions) {
+      openOptions = true
+      error = t('invalidEncoderOptions')
+      return
+    }
+    const snapshotOptions: ConversionOptions = {
+      ...options,
+      trimStart: Number(trimStart) || 0,
+      trimEnd: Number(trimEnd) || 0,
+      width: Number(width) || 0,
+      height: Number(height) || 0,
+      crop: {
+        x: Number(crop.x) || 0,
+        y: Number(crop.y) || 0,
+        width: Number(crop.width) || 0,
+        height: Number(crop.height) || 0,
+      },
+      profile: profile ? { ...profile, video_options: videoOptions, audio_options: audioOptions } : undefined,
+    }
+    if (!profile || !capabilities || !supportedProfile(profile, capabilities)) {
+      error = t('invalidProfile')
+      return
+    }
+    if ((subtitleMode === 'copy' && !subtitleCopyAllowed) || (subtitleMode === 'burn' && !subtitleBurnAllowed)) {
+      openStreams = true
+      error = t('unsupportedSubtitle')
+      return
+    }
+    if (hardwareDecode.startsWith('backend:') && !decoderBackends.includes(hardwareDecode.slice(8))) {
+      error = t('hardwareUnavailable')
+      return
+    }
     const invalid = validateConversion(sources, snapshotOptions)
-    if (!profile || !capabilities || !supportedProfile(profile, capabilities)) { error = t('invalidProfile'); return }
-    if ((subtitleMode === 'copy' && !subtitleCopyAllowed) || (subtitleMode === 'burn' && !subtitleBurnAllowed)) { error = t('unsupportedSubtitle'); return }
-    if (hardwareDecode.startsWith('backend:') && !decoderBackends.includes(hardwareDecode.slice(8))) { error = t('hardwareUnavailable'); return }
-    if (invalid) { error = t(invalid.key, { path: invalid.path || '' }); return }
+    if (invalid) {
+      if (invalid.key === 'missingStream' || (invalid.key === 'copyIncompatibleFilters' && subtitleMode === 'burn')) {
+        openStreams = true
+      } else if (
+        invalid.key === 'invalidTrim' ||
+        invalid.key === 'invalidDimensions' ||
+        invalid.key === 'invalidFPS' ||
+        invalid.key === 'copyIncompatibleFilters'
+      ) {
+        openFilters = true
+      } else if (invalid.key === 'invalidEncoderOptions') {
+        openOptions = true
+      }
+      error = t(invalid.key, { path: invalid.path || '' })
+      return
+    }
     enqueueing = true
     let added = 0
+    let replaceAll = false
     const snapshot = [...sources]
     try {
       const groups = mode === 'concatenate' ? [snapshot] : snapshot.map(source => [source])
-      for (const group of groups) {
+      for (let i = 0; i < groups.length; i++) {
+        const group = groups[i]
         const spec = makeSpec(group, snapshotOptions)
         let job: Job
-        try { job = await api.addJob(spec) }
-        catch (cause) {
+        try {
+          job = await api.addJob(spec)
+        } catch (cause) {
           if (!errorText(cause).startsWith('OUTPUT_EXISTS:')) throw cause
-          if (!window.confirm(t('confirmOverwrite', { path: spec.outputPath }))) throw new Error(t('overwriteDeclined'))
+          if (!replaceAll) {
+            const decision = await askOverwrite(spec.outputPath, groups.length - i)
+            if (decision === 'cancel') throw new Error(t('overwriteDeclined'))
+            if (decision === 'skip') continue
+            if (decision === 'replaceAll') replaceAll = true
+          }
           job = await api.addJob({ ...spec, overwriteConfirmed: true })
         }
-        jobs = jobs.some(item => item.id === job.id) ? jobs.map(item => item.id === job.id ? job : item) : [...jobs, job]
+        jobs = jobs.some(item => item.id === job.id)
+          ? jobs.map(item => item.id === job.id ? mergeJob(item, job) : item)
+          : [...jobs, job]
         added++
         const completedPaths = new Set(group.map(source => source.path))
         sources = sources.filter(source => !completedPaths.has(source.path))
       }
-      notice = t('queueAdded')
-    } catch (cause) { error = `${added ? `${t('partialQueue', { count: added })} ` : ''}${errorText(cause)}` }
-    finally { enqueueing = false }
+      if (sources.length === 0) resetSourceScopedSelections()
+      if (added > 0) {
+        if (autoStart) {
+          await api.startQueue()
+        }
+        notice = t('queueAdded')
+        onToast?.('success', t('queueAdded'))
+      }
+    } catch (cause) {
+      error = `${added ? `${t('partialQueue', { count: added })} ` : ''}${errorText(cause)}`
+    } finally {
+      enqueueing = false
+      if (pendingDrops.length > 0 && live) {
+        const queuedDrops = pendingDrops
+        pendingDrops = []
+        void addPaths(queuedDrops, true)
+      }
+    }
   }
 
   async function startQueue() {
     if (blocked || starting) return
-    starting = true; error = ''; notice = ''
-    try { await api.startQueue() }
-    catch (cause) { error = errorText(cause) }
-    finally { starting = false }
+    starting = true
+    error = ''
+    notice = ''
+    try {
+      await api.startQueue()
+    } catch (cause) {
+      error = errorText(cause)
+    } finally {
+      starting = false
+    }
   }
 
-  async function jobAction(job: Job, action: 'cancel' | 'remove') {
-    busyJobs = [...busyJobs, job.id]; error = ''
+  async function cancelAll() {
+    if (!hasCancelAll || cancellingAll || activeCount === 0) return
+    cancellingAll = true
+    error = ''
+    const activeIds = jobs.filter(j => j.state === 'running' || j.state === 'probing').map(j => j.id)
+    cancellingJobs = new Set([...cancellingJobs, ...activeIds])
     try {
-      if (action === 'cancel') await api.cancelJob(job.id)
-      else { await api.removeJob(job.id); jobs = jobs.filter(item => item.id !== job.id) }
-    } catch (cause) { error = errorText(cause) }
-    finally { busyJobs = busyJobs.filter(id => id !== job.id) }
+      await api.cancelAllJobs()
+      onToast?.('info', t('cancelledAllToast'))
+    } catch (cause) {
+      cancellingJobs = new Set([...cancellingJobs].filter(id => !activeIds.includes(id)))
+      error = errorText(cause)
+    } finally {
+      cancellingAll = false
+    }
+  }
+
+  async function clearFinished() {
+    if (!hasClearFinished || clearingFinished || finishedCount === 0) return
+    clearingFinished = true
+    error = ''
+    try {
+      const removed = await api.clearFinishedJobs()
+      jobs = jobs.filter(item => !isTerminalState(item.state))
+      onToast?.('info', t('clearedFinishedToast', { count: removed || finishedCount }))
+    } catch (cause) {
+      error = errorText(cause)
+    } finally {
+      clearingFinished = false
+    }
+  }
+
+  async function jobAction(job: Job, action: 'cancel' | 'remove' | 'retry') {
+    busyJobs = new Set([...busyJobs, job.id])
+    error = ''
+    try {
+      if (action === 'cancel') {
+        cancellingJobs = new Set([...cancellingJobs, job.id])
+        await api.cancelJob(job.id)
+      } else if (action === 'remove') {
+        await api.removeJob(job.id)
+        jobs = jobs.filter(item => item.id !== job.id)
+      } else if (action === 'retry' && hasRetryJob) {
+        retriedJobIds = new Set([...retriedJobIds, job.id])
+        const retried = await api.retryJob(job.id)
+        const allowRetryReset = retriedJobIds.has(retried.id)
+        cancellingJobs = new Set([...cancellingJobs].filter(id => id !== job.id))
+        jobs = jobs.some(item => item.id === retried.id)
+          ? jobs.map(item => item.id === retried.id ? mergeJob(item, retried, allowRetryReset) : item)
+          : [...jobs, retried]
+        retriedJobIds = new Set([...retriedJobIds].filter(id => id !== job.id))
+        onToast?.('info', t('jobRetried'))
+      }
+    } catch (cause) {
+      if (action === 'cancel') cancellingJobs = new Set([...cancellingJobs].filter(id => id !== job.id))
+      if (action === 'retry') retriedJobIds = new Set([...retriedJobIds].filter(id => id !== job.id))
+      error = errorText(cause)
+    } finally {
+      busyJobs = new Set([...busyJobs].filter(id => id !== job.id))
+    }
+  }
+
+  async function revealOutput(path: string) {
+    if (!hasRevealInFolder) return
+    error = ''
+    try {
+      await api.revealInFolder(path)
+    } catch (cause) {
+      error = errorText(cause)
+    }
+  }
+
+  async function copyPath(path: string) {
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(path)
+      } else {
+        const area = document.createElement('textarea')
+        area.value = path
+        area.setAttribute('readonly', '')
+        area.style.position = 'fixed'
+        area.style.opacity = '0'
+        document.body.appendChild(area)
+        area.select()
+        document.execCommand('copy')
+        document.body.removeChild(area)
+      }
+      notice = t('copied')
+      onToast?.('info', t('copied'))
+    } catch (cause) {
+      error = errorText(cause)
+    }
   }
 
   async function saveProfile() {
     if (blocked || savingProfile) return
-    if (!profile || !profileName.trim()) { error = t('invalidProfileName'); return }
-    if (!capabilities || !supportedProfile(profile, capabilities)) { error = t('invalidProfile'); return }
-    savingProfile = true; error = ''; notice = ''
-    const videoOptions = parseEncoderOptions(videoOptionsText)
-    const audioOptions = parseEncoderOptions(audioOptionsText)
-    if (!videoOptions || !audioOptions) { error = t('invalidEncoderOptions'); savingProfile = false; return }
-    const custom = { ...profile, id: `custom-${crypto.randomUUID()}`, name: profileName.trim(), video_options: videoOptions, audio_options: audioOptions }
+    if (!profile || !profileName.trim()) {
+      error = t('invalidProfileName')
+      return
+    }
+    if (!capabilities || !supportedProfile(profile, capabilities)) {
+      error = t('invalidProfile')
+      return
+    }
+    savingProfile = true
+    error = ''
+    notice = ''
+    const hasVideoEnc = !!profile.video_encoder && profile.video_encoder !== 'copy'
+    const hasAudioEnc = !!profile.audio_encoder && profile.audio_encoder !== 'copy'
+    const videoOptions = hasVideoEnc ? parseEncoderOptions(videoOptionsText) : {}
+    const audioOptions = hasAudioEnc ? parseEncoderOptions(audioOptionsText) : {}
+    if (!videoOptions || !audioOptions) {
+      openOptions = true
+      error = t('invalidEncoderOptions')
+      savingProfile = false
+      return
+    }
+    const custom: Profile = {
+      ...profile,
+      id: generateProfileId(),
+      name: profileName.trim(),
+      video_options: videoOptions,
+      audio_options: audioOptions,
+    }
     try {
       await api.saveProfile(custom)
-      profiles = [...profiles, custom]; draftProfile = null; profileID = custom.id; profileName = ''; notice = t('profileSaved')
-    } catch (cause) { error = errorText(cause) }
-    finally { savingProfile = false }
+      profiles = [...profiles, custom]
+      draftProfile = null
+      profileID = custom.id
+      profileName = ''
+      notice = t('profileSaved')
+      onToast?.('success', t('profileSaved'))
+    } catch (cause) {
+      error = errorText(cause)
+    } finally {
+      savingProfile = false
+    }
+  }
+
+  async function deleteSelectedProfile() {
+    if (!isCustomDeletable || deletingProfile || blocked) return
+    const targetId = profileID
+    deletingProfile = true
+    error = ''
+    notice = ''
+    try {
+      await api.deleteProfile(targetId)
+      profiles = profiles.filter(item => item.id !== targetId)
+      if (profiles.length > 0) chooseProfile(profiles[0].id)
+      else if (capabilities) {
+        const fallback = seedFallbackProfile(capabilities)
+        if (fallback) chooseProfile('', fallback)
+        else { profileID = ''; draftProfile = null }
+      }
+      notice = t('profileDeleted')
+      onToast?.('info', t('profileDeleted'))
+    } catch (cause) {
+      error = errorText(cause)
+    } finally {
+      deletingProfile = false
+    }
+  }
+
+  function jobEncoderBadge(job: Job): string {
+    const v = job.spec.profile.video_encoder
+    const a = job.spec.profile.audio_encoder
+    if (v === 'copy' || (!v && a === 'copy')) return t('streamCopyBadge')
+    if (v && isHardwareEncoder(v, capabilities)) return t('hardwareBadge')
+    if (v || a) return t('softwareBadge')
+    return ''
   }
 </script>
 
 <section class="screen queue-screen" aria-labelledby="queue-title">
   <header class="screen-heading">
-    <div><h1 id="queue-title">{t('queueTitle')}</h1><p>{t('queueIntro')}</p></div>
-    <div class="button-row"><button class="strong" disabled={picking || enqueueing} on:click={openFiles}>{t('addFiles')}</button><button aria-expanded={pathEditor} on:click={() => pathEditor = !pathEditor} disabled={enqueueing}>{t('paths')}</button></div>
+    <div>
+      <h1 id="queue-title">{t('queueTitle')}</h1>
+      <p>{t('queueIntro')}</p>
+    </div>
+    <div class="button-row">
+      <button class="strong" disabled={blocked || picking || enqueueing} on:click={openFiles}>{t('addFiles')}</button>
+      <button aria-expanded={pathEditor} on:click={() => pathEditor = !pathEditor} disabled={blocked || enqueueing}>{t('pathsButton')}</button>
+    </div>
   </header>
+
+  {#if activeCount > 0 && sleepStatusError && !sleepWarningDismissed}
+    <div class="inline-banner inline-banner-warning" role="status" transition:fade={{ duration: reducedMotion ? 0 : 140 }}>
+      <span>{t('sleepUnavailable')} {sleepStatusError}</span>
+      <button type="button" class="compact-btn" on:click={() => sleepWarningDismissed = true}>{t('dismiss')}</button>
+    </div>
+  {/if}
+
   {#if pathEditor}
-    <form class="path-editor" on:submit|preventDefault={() => addPaths(pathText.split(/\r?\n/))}>
-      <label for="file-paths">{t('paths')}</label>
-      <textarea id="file-paths" rows="4" bind:value={pathText} required aria-describedby="paths-help"></textarea>
+    <form class="path-editor" transition:fade={{ duration: reducedMotion ? 0 : 140 }} on:submit|preventDefault={() => addPaths(pathText.split(/\r?\n/))}>
+      <label for="file-paths">{t('pathsLabel')}</label>
+      <textarea id="file-paths" class="mono-input" rows="4" bind:value={pathText} required aria-describedby="paths-help"></textarea>
       <p class="hint" id="paths-help">{t('pathsHelp')}</p>
-      <div class="button-row"><button class="strong" type="submit">{t('probeFiles')}</button><button type="button" on:click={() => pathEditor = false}>{t('close')}</button></div>
+      {#if error}<p role="alert" class="message message-error error-detail">{error}</p>{/if}
+      <div class="button-row">
+        <button class="strong" type="submit" disabled={enqueueing}>{t('probeFiles')}</button>
+        <button type="button" on:click={() => pathEditor = false}>{t('close')}</button>
+      </div>
     </form>
   {/if}
-  {#if loading}<p class="state-panel" role="status">{t('loadingQueue')}</p>{/if}
-  {#if loadError}<div class="state-panel" role="alert"><h2>{t('queueLoadError')}</h2><p class="error-detail">{loadError}</p><button on:click={loadQueue}>{t('retryLoad')}</button></div>{/if}
+
+  {#if loading}
+    <p class="state-panel" role="status">{t('loadingQueue')}</p>
+  {/if}
+
+  {#if loadError}
+    <div class="state-panel state-panel-error" role="alert">
+      <h2>{t('queueLoadError')}</h2>
+      <p class="error-detail">{loadError}</p>
+      <button on:click={loadQueue}>{t('retryLoad')}</button>
+    </div>
+  {/if}
+
   {#if !loading && !loadError && !sources.length && !jobs.length}
-    <div class="empty-state"><h2>{t('emptyTitle')}</h2><p>{t('emptyHelp')}</p><button on:click={openFiles} disabled={picking}>{t('addFiles')}</button></div>
+    <div class="empty-state">
+      <h2>{t('emptyTitle')}</h2>
+      <p>{t('emptyHelp')}</p>
+      <p class="empty-drop-hint">{t('emptyDropHint')}</p>
+      <button class="strong" on:click={openFiles} disabled={blocked || picking}>{t('addFiles')}</button>
+    </div>
   {/if}
 
-  {#if sources.length}
-    <section class="source-section" aria-labelledby="sources-title">
-      <div class="section-heading"><h2 id="sources-title">{t('sources')}</h2><p class="hint">{t('sourceHelp')}</p></div>
-      <ol class="source-list">
-        {#each sources as source, index (source.path)}
-          <li class="source-row">
-            <div class="source-heading"><strong title={source.path}>{fileName(source.path)}</strong><div class="row-actions">
-              <button disabled={index === 0 || enqueueing} on:click={() => moveSource(index, -1)} aria-label={`${t('up')}: ${fileName(source.path)}`}>{t('up')}</button>
-              <button disabled={index === sources.length - 1 || enqueueing} on:click={() => moveSource(index, 1)} aria-label={`${t('down')}: ${fileName(source.path)}`}>{t('down')}</button>
-              <button disabled={enqueueing} aria-label={t('removeSource', { name: fileName(source.path) })} on:click={() => sources = sources.filter(item => item.path !== source.path)}>{t('remove')}</button>
-            </div></div>
-            <p class="file-path">{source.path}</p>
-            {#if source.state === 'probing'}<p role="status">{t('probing')}</p>
-            {:else if source.state === 'error'}<div role="alert"><p>{t('probeError')}</p><p class="error-detail">{source.error}</p><button on:click={() => inspect(source.path)} disabled={enqueueing}>{t('retry')}</button></div>
-            {:else if source.info}
-              <p class="media-summary">{source.info.container} · {t('duration')}: {formatTime(source.info.durationSeconds)} · {t('size')}: {(source.info.sizeBytes / 1024 / 1024).toFixed(1)} MiB</p>
-              <ul class="stream-summary">{#each source.info.streams as stream}<li>{stream.type === 'video' ? t('video') : stream.type === 'audio' ? t('audio') : stream.type === 'subtitle' ? t('subtitle') : t('dataStream')} {streamLabel(stream)}</li>{/each}</ul>
-              {#if mode === 'individual'}<label>{t('output')}<input bind:value={source.output} disabled={enqueueing} spellcheck="false" placeholder={t('outputPending')} /></label>{/if}
-            {/if}
-          </li>
-        {/each}
-      </ol>
-    </section>
-    <section class="conversion-section" aria-labelledby="conversion-title">
-      <div class="section-heading"><h2 id="conversion-title">{t('conversion')}</h2><button on:click={loadProfiles} disabled={profilesLoading || enqueueing}>{t('refreshCapabilities')}</button></div>
-      {#if profilesLoading}<p role="status">{t('loadingProfiles')}</p>{/if}
-      {#if profileError}<div role="alert"><p class="error-detail">{profileError}</p><button on:click={loadProfiles}>{t('retry')}</button></div>{/if}
-      {#if !profilesLoading && !profiles.length}<p role="status">{t('noProfiles')}</p>{/if}
-      <fieldset disabled={enqueueing || savingProfile || profilesLoading || !profiles.length}>
-        <div class="field-grid">
-          <label>{t('mode')}<select bind:value={mode}><option value="individual">{t('individual')}</option><option value="concatenate">{t('concatenate')}</option></select></label>
-			{#if mode === 'concatenate'}<label class="full-width">{t('output')}<input bind:value={concatOutput} spellcheck="false" required /></label>{/if}
-			<label>{t('profile')}<select value={profileID} on:change={event => chooseProfile(event.currentTarget.value)}>{#if draftProfile}<option value="">{t('customSetup')}</option>{/if}{#each profiles as item}<option value={item.id}>{displayProfileName(item)}</option>{/each}</select></label>
-          <label>{t('container')}<select value={profile?.container} on:change={event => chooseCapability('container', event.currentTarget.value)}>{#if profile && !containers.includes(profile.container)}<option value={profile.container} disabled>{profile.container} ({t('unavailable')})</option>{/if}{#each containers as value}<option value={value}>{value}</option>{/each}</select></label>
-          <label>{t('videoEncoder')}<select value={profile?.video_encoder} on:change={event => chooseCapability('video_encoder', event.currentTarget.value)}>{#if profile && !videoEncoders.includes(profile.video_encoder)}<option value={profile.video_encoder} disabled>{profile.video_encoder} ({t('unavailable')})</option>{/if}{#each videoEncoders as value}<option value={value}>{value || t('noVideo')}</option>{/each}</select></label>
-          <label>{t('audioEncoder')}<select value={profile?.audio_encoder} on:change={event => chooseCapability('audio_encoder', event.currentTarget.value)}>{#if profile && !audioEncoders.includes(profile.audio_encoder)}<option value={profile.audio_encoder} disabled>{profile.audio_encoder} ({t('unavailable')})</option>{/if}{#each audioEncoders as value}<option value={value}>{value || t('noAudio')}</option>{/each}</select></label>
-          <label>{t('hardwareDecode')}<select bind:value={hardwareDecode}><option value="auto">{t('decodeAuto')}</option><option value="off">{t('decodeOff')}</option>{#if hardwareDecode.startsWith('backend:') && !decoderBackends.includes(hardwareDecode.slice(8))}<option value={hardwareDecode} disabled>{hardwareDecode.slice(8)} ({t('unavailable')})</option>{/if}{#each decoderBackends as backend}<option value={`backend:${backend}`}>{backend}</option>{/each}</select></label>
-        </div>
-        <details class="advanced-section">
-          <summary>{t('streams')}</summary><p class="hint">{t('streamHelp')}</p>
-          {#if mode === 'concatenate' && capabilities && !capabilities.concatSubtitles}<p class="hint">{t('concatSubtitleHelp')}</p>{/if}
-          <div class="field-grid">
-            {#if profile?.video_encoder}<label>{t('videoStream')}<select bind:value={videoStream}><option value={null}>{t('automatic')}</option>{#each streamList.filter(stream => stream.type === 'video') as stream}<option value={stream.index}>{streamLabel(stream)}</option>{/each}</select></label>{/if}
-            {#if profile?.audio_encoder}<fieldset class="audio-streams"><legend>{t('audioStreams')}</legend>{#each streamList.filter(stream => stream.type === 'audio') as stream}<label class="check-field"><input type="checkbox" bind:group={audioStreams} value={stream.index} />{streamLabel(stream)}</label>{/each}</fieldset>{/if}
-            {#if profile?.video_encoder}<label>{t('subtitleStream')}<select bind:value={subtitleStream} on:change={() => { if (subtitleStream === null) subtitleMode = 'none' }}><option value={null}>{t('none')}</option>{#each streamList.filter(stream => stream.type === 'subtitle') as stream}<option value={stream.index}>{streamLabel(stream)}</option>{/each}</select></label>
-            <label>{t('subtitle')}<select bind:value={subtitleMode} disabled={subtitleStream === null}><option value="none">{t('none')}</option><option value="copy" disabled={!subtitleCopyAllowed}>{t('copy')}</option><option value="burn" disabled={!subtitleBurnAllowed}>{t('burn')}</option></select></label>{/if}
-          </div>
-        </details>
-        <details class="advanced-section">
-          <summary>{t('filters')}</summary>
-          <div class="field-grid">
-            <label>{t('start')} ({t('seconds')})<input type="number" min="0" step="any" bind:value={trimStart} /></label>
-            <label>{t('end')} ({t('seconds')})<input type="number" min="0" step="any" bind:value={trimEnd} /></label>
-          </div>
-          {#if profile?.video_encoder}
-            <label class="check-field"><input type="checkbox" bind:checked={cropEnabled} />{t('cropEnabled')}</label>
-            {#if cropEnabled}<div class="field-grid four-columns"><label>{t('x')}<input type="number" min="0" step="1" bind:value={crop.x} /></label><label>{t('y')}<input type="number" min="0" step="1" bind:value={crop.y} /></label><label>{t('width')}<input type="number" min="1" step="1" bind:value={crop.width} /></label><label>{t('height')}<input type="number" min="1" step="1" bind:value={crop.height} /></label></div>{/if}
-            <h3>{t('scale')}</h3><div class="field-grid"><label>{t('width')}<input type="number" min="0" step="1" bind:value={width} /></label><label>{t('height')}<input type="number" min="0" step="1" bind:value={height} /></label><label>{t('fps')}<input bind:value={frameRate} placeholder="24000/1001" /></label><label class="check-field"><input type="checkbox" bind:checked={deinterlace} />{t('deinterlace')}</label></div>
-          {/if}
-        </details>
-        <details class="advanced-section">
-          <summary>{t('encoderOptions')}</summary><p class="hint">{t('encoderOptionsHelp')}</p>
-          <div class="field-grid"><label>{t('videoOptions')}<textarea rows="3" bind:value={videoOptionsText} spellcheck="false" disabled={!profile?.video_encoder}></textarea></label><label>{t('audioOptions')}<textarea rows="3" bind:value={audioOptionsText} spellcheck="false" disabled={!profile?.audio_encoder}></textarea></label></div>
-        </details>
-        <div class="profile-save"><label for="profile-name">{t('profileName')}</label><div class="inline-controls"><input id="profile-name" bind:value={profileName} /><button disabled={blocked || savingProfile || !supportedSetup} on:click={saveProfile}>{savingProfile ? t('saving') : t('saveProfile')}</button></div></div>
-        <p class="hint">{t('outputHelp')}</p><div class="form-footer"><button class="strong" disabled={blocked || profilesLoading || !ready || !supportedSetup || enqueueing} on:click={enqueue}>{enqueueing ? t('saving') : t('queueJobs')}</button></div>
-      </fieldset>
-    </section>
+  {#if error && !sources.length && !pathEditor}
+    <p role="alert" class="message message-error error-detail">{error}</p>
+  {/if}
+  {#if notice && !sources.length}
+    <p role="status" class="message message-success">{notice}</p>
   {/if}
 
-  {#if error}<p role="alert" class="message error-detail">{error}</p>{/if}
-  {#if notice}<p role="status" class="message">{notice}</p>{/if}
-  {#if jobs.length}
-    <section class="jobs-section" aria-labelledby="jobs-title">
-      <div class="section-heading"><h2 id="jobs-title">{t('queuedJobs')} <span class="count">{jobs.length}</span></h2><button class="strong" disabled={blocked || !queued || starting || loading} on:click={startQueue}>{starting ? t('starting') : t('startQueue')}</button></div>
-      <ol class="job-list">
-        {#each jobs as job (job.id)}
-          {@const percent = job.state === 'completed' ? 100 : progressPercent(job.progress?.outTime || 0, job.progress?.totalDuration || 0)}
-          <li class="job-row" class:encoding={job.state === 'running'}>
-            <div class="job-heading"><div class="job-name"><strong>{fileName(job.spec.outputPath)}</strong><span class="job-state">{t(job.state)}</span></div>
-              <div class="row-actions">{#if job.state === 'running' || job.state === 'probing'}<button disabled={busyJobs.includes(job.id)} on:click={() => jobAction(job, 'cancel')}>{t('cancel')}</button>{:else}<button disabled={blocked || busyJobs.includes(job.id)} on:click={() => jobAction(job, 'remove')}>{t('remove')}</button>{/if}</div>
+  <div class:queue-workspace={sources.length > 0}>
+    <div class="queue-primary">
+      {#if sources.length}
+        <section class="source-section" aria-labelledby="sources-title">
+          <div class="section-heading">
+            <div>
+              <h2 id="sources-title">{t('sources')} <span class="count">{sources.length}</span></h2>
+              <p class="hint">{t('sourceHelp')}</p>
             </div>
-            <p class="file-path">{job.spec.outputPath}</p><p class="hint">{job.spec.profile.name} · {t('fileCount', { count: job.spec.inputs.length })}</p>
-            {#if job.state === 'running' || job.state === 'completed'}<div class="progress-line"><progress max="100" value={percent} aria-label={`${fileName(job.spec.outputPath)}: ${t(job.state)}`}></progress><span>{percent.toFixed(1)}%</span></div>{/if}
-            {#if job.state === 'running'}<div class="progress-details"><span>{t('encoded')}: {formatTime((job.progress?.outTime || 0) / 1e9)}</span>{#if job.progress?.speed > 0}<span>{t('speed')}: {job.progress.speed.toFixed(2)}×</span>{#if job.progress.totalDuration > 0}<span>{t('remaining')}: {formatTime(Math.max(0, (job.progress.totalDuration - job.progress.outTime) / 1e9 / job.progress.speed))}</span>{/if}{/if}</div>{/if}
-            {#if job.state === 'completed'}<p>{t('completedHelp')}</p>{/if}
-            {#if job.state === 'failed'}<div role="alert"><p class="error-detail">{job.error}</p><p>{t('failedHelp')}</p></div>{/if}
-            {#if job.state === 'cancelled'}<p>{t('cancelledHelp')}</p>{/if}
-          </li>
-        {/each}
-      </ol>
-    </section>
-  {/if}
+            <div class="button-row">
+              {#if hasSelectOutputDir}
+                <button type="button" class="compact-btn" disabled={enqueueing} on:click={chooseBatchOutputDirectory}>{t('batchOutputDir')}</button>
+              {/if}
+              <button type="button" class="compact-btn danger-action" disabled={enqueueing} on:click={clearAllSources}>{t('clearSources')}</button>
+            </div>
+          </div>
+
+          {#if allAudioOnly && profile?.video_encoder}
+            <p class="inline-banner inline-banner-info" role="status">{t('audioOnlyHint')}</p>
+          {/if}
+
+          <ol class="source-list">
+            {#each sources as source, index (source.path)}
+              {@const isIncompatible = incompatiblePaths.has(source.path)}
+              <li class="source-row" animate:flip={{ duration: reducedMotion ? 0 : 180 }}>
+                <div class="source-heading">
+                  <div class="source-title-group">
+                    <strong title={source.path}>{fileName(source.path)}</strong>
+                    {#if mode === 'concatenate' && source.state === 'ready' && sources.length > 1}
+                      <span class="pill" class:pill-danger={isIncompatible} class:pill-success={!isIncompatible}>
+                        {isIncompatible ? t('concatIncompatibleBadge') : t('concatCompatible')}
+                      </span>
+                    {/if}
+                  </div>
+                  <div class="row-actions">
+                    <button disabled={index === 0 || enqueueing} on:click={() => moveSource(index, -1)} aria-label={`${t('up')}: ${fileName(source.path)}`}>{t('up')}</button>
+                    <button disabled={index === sources.length - 1 || enqueueing} on:click={() => moveSource(index, 1)} aria-label={`${t('down')}: ${fileName(source.path)}`}>{t('down')}</button>
+                    <button class="danger-action" disabled={enqueueing} aria-label={t('removeSource', { name: fileName(source.path) })} on:click={() => removeSource(source.path)}>{t('remove')}</button>
+                  </div>
+                </div>
+                <p class="file-path" title={source.path}>{middleTruncate(source.path)}</p>
+                {#if source.state === 'probing'}
+                  <div class="probe-status" role="status">
+                    <div class="progress-track indeterminate progress-slim" aria-hidden="true"><div class="progress-fill"></div></div>
+                    <span>{t('probing')}</span>
+                  </div>
+                {:else if source.state === 'error'}
+                  <div class="row-alert" role="alert">
+                    <p>{t('probeError')}</p>
+                    <p class="error-detail">{source.error}</p>
+                    <button on:click={() => inspect(source.path)} disabled={enqueueing}>{t('retry')}</button>
+                  </div>
+                {:else if source.info}
+                  <p class="media-summary">
+                    {source.info.container} · {t('duration')}: {source.info.durationSeconds > 0 ? formatTime(source.info.durationSeconds) : t('unknown')} · {t('size')}: {formatBytes(source.info.sizeBytes)}
+                  </p>
+                  <ul class="stream-summary">
+                    {#each source.info.streams as stream}
+                      <li>{stream.type === 'video' ? t('video') : stream.type === 'audio' ? t('audio') : stream.type === 'subtitle' ? t('subtitle') : t('dataStream')} {streamLabel(stream)}</li>
+                    {/each}
+                  </ul>
+                  {#if mode === 'individual'}
+                    <div class="field source-output-field">
+                      <label for={`source-output-${index}`}>{t('output')}</label>
+                      <div class="inline-controls">
+                        <input id={`source-output-${index}`} class="mono-input" bind:value={source.output} disabled={enqueueing} spellcheck="false" placeholder={t('outputPending')} />
+                        {#if hasSelectOutputFile}
+                          <button type="button" class="compact-btn" disabled={enqueueing} on:click={() => browseSourceOutput(source)}>{t('browseOutput')}</button>
+                        {/if}
+                      </div>
+                    </div>
+                  {/if}
+                {/if}
+              </li>
+            {/each}
+          </ol>
+        </section>
+      {/if}
+
+      {#if jobs.length}
+        <section class="jobs-section" class:jobs-section-solo={!sources.length} aria-labelledby="jobs-title">
+          <div class="section-heading">
+            <h2 id="jobs-title">{t('queuedJobs')} <span class="count">{jobs.length}</span></h2>
+            <div class="button-row">
+              {#if hasCancelAll && activeCount > 0}
+                <button type="button" class="compact-btn danger-action" disabled={blocked || cancellingAll} on:click={cancelAll}>{t('cancelAll')}</button>
+              {/if}
+              {#if hasClearFinished && finishedCount > 0}
+                <button type="button" class="compact-btn" disabled={clearingFinished} on:click={clearFinished}>{t('clearFinished')}</button>
+              {/if}
+              <button
+                class="strong"
+                disabled={blocked || starting || loading || activeCount > 0 || queuedCount === 0}
+                on:click={startQueue}
+              >
+                {starting ? t('starting') : activeCount > 0 ? t('queueRunning') : t('startQueue')}
+              </button>
+            </div>
+          </div>
+
+          <ol class="job-list">
+            {#each jobs as job (job.id)}
+              {@const isIndeterminate = job.state === 'probing' || (job.state === 'running' && !(job.progress?.totalDuration > 0))}
+              {@const percent = job.state === 'completed' ? 100 : progressPercent(job.progress?.outTime || 0, job.progress?.totalDuration || 0)}
+              {@const roundedPercent = Math.round(percent * 10) / 10}
+              {@const isBusy = busyJobs.has(job.id)}
+              {@const isCancelling = cancellingJobs.has(job.id)}
+              {@const badge = jobEncoderBadge(job)}
+              <li class={`job-row job-state-${job.state}`} class:encoding={job.state === 'running'}>
+                <div class="job-heading">
+                  <div class="job-name">
+                    <div class="job-title-line">
+                      <strong title={job.spec.outputPath}>{fileName(job.spec.outputPath)}</strong>
+                      <span class={`status-pill status-${job.state}`}>
+                        <span class="status-dot" aria-hidden="true"></span>
+                        {job.state === 'probing' ? t('probingBadge') : t(job.state)}
+                      </span>
+                      {#if badge}
+                        <span class="pill pill-muted">{badge}</span>
+                      {/if}
+                    </div>
+                    <p class="file-path" title={job.spec.outputPath}>{middleTruncate(job.spec.outputPath)}</p>
+                    <p class="hint job-meta">{displayProfileName(job.spec.profile)} · {t('fileCount', { count: job.spec.inputs.length })}</p>
+                  </div>
+                  <div class="row-actions">
+                    {#if job.state === 'running' || job.state === 'probing'}
+                      <button class="danger-action" disabled={isBusy || isCancelling} on:click={() => jobAction(job, 'cancel')}>
+                        {isCancelling ? t('cancelling') : t('cancel')}
+                      </button>
+                    {:else}
+                      {#if job.state === 'completed'}
+                        {#if hasRevealInFolder}
+                          <button type="button" on:click={() => revealOutput(job.spec.outputPath)}>{t('revealFile')}</button>
+                        {/if}
+                        <button type="button" on:click={() => copyPath(job.spec.outputPath)}>{t('copyPath')}</button>
+                      {/if}
+                      {#if (job.state === 'failed' || job.state === 'cancelled') && hasRetryJob}
+                        <button type="button" disabled={blocked || isBusy} on:click={() => jobAction(job, 'retry')}>{t('retry')}</button>
+                      {/if}
+                      <button class="danger-action" disabled={blocked || isBusy} on:click={() => jobAction(job, 'remove')}>{t('remove')}</button>
+                    {/if}
+                  </div>
+                </div>
+
+                {#if job.state === 'probing' || job.state === 'running' || job.state === 'completed'}
+                  <div class="progress-line">
+                    <div
+                      class="progress-track"
+                      class:indeterminate={isIndeterminate}
+                      class:completed={job.state === 'completed'}
+                      role="progressbar"
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={isIndeterminate ? undefined : roundedPercent}
+                      aria-label={`${fileName(job.spec.outputPath)}: ${job.state === 'probing' ? t('probingBadge') : t(job.state)}`}
+                    >
+                      <div class="progress-fill" style={`--progress: ${isIndeterminate ? 0.35 : percent / 100}`}></div>
+                    </div>
+                    {#if !isIndeterminate}
+                      <span class="progress-pct">{percent.toFixed(1)}%</span>
+                    {/if}
+                  </div>
+                {/if}
+
+                {#if job.state === 'running'}
+                  <div class="progress-details">
+                    <span>{t('encoded')}: {formatTime((job.progress?.outTime || 0) / 1e9)}</span>
+                    {#if job.progress?.speed > 0}
+                      <span>{t('speed')}: {job.progress.speed.toFixed(2)}×</span>
+                      {#if job.progress.totalDuration > 0}
+                        <span>{t('remaining')}: {formatTime(Math.max(0, (job.progress.totalDuration - job.progress.outTime) / 1e9 / job.progress.speed))}</span>
+                      {/if}
+                    {/if}
+                  </div>
+                {/if}
+                {#if job.state === 'completed'}
+                  <p class="job-note">{t('completedHelp')}</p>
+                {/if}
+                {#if job.state === 'failed'}
+                  <div class="row-alert" role="alert">
+                    <p class="error-detail">{job.error}</p>
+                    <p>{t('failedHelp')}</p>
+                  </div>
+                {/if}
+                {#if job.state === 'cancelled'}
+                  <p class="job-note">{t('cancelledHelp')}</p>
+                {/if}
+              </li>
+            {/each}
+          </ol>
+        </section>
+      {/if}
+    </div>
+
+    {#if sources.length}
+      <aside class="queue-inspector">
+        <section class="conversion-section" aria-labelledby="conversion-title">
+          <div class="section-heading">
+            <h2 id="conversion-title">{t('conversion')}</h2>
+            <button type="button" class="compact-btn" on:click={loadProfiles} disabled={profilesLoading || enqueueing}>{t('refreshCapabilities')}</button>
+          </div>
+          {#if profilesLoading}<p role="status" class="hint">{t('loadingProfiles')}</p>{/if}
+          {#if profileError}
+            <div class="row-alert" role="alert">
+              <p class="error-detail">{profileError}</p>
+              <button type="button" on:click={loadProfiles}>{t('retry')}</button>
+            </div>
+          {/if}
+          {#if !profilesLoading && capabilities && !profiles.length}<p role="status" class="hint">{t('noProfiles')}</p>{/if}
+
+          <fieldset disabled={enqueueing || savingProfile || profilesLoading || !capabilities}>
+            <div class="field-grid">
+              <label>{t('mode')}
+                <select bind:value={mode}>
+                  <option value="individual">{t('individual')}</option>
+                  <option value="concatenate">{t('concatenate')}</option>
+                </select>
+              </label>
+
+              <div class="field">
+                <label for="profile-select">{t('profile')}</label>
+                <div class="inline-controls">
+                  <select id="profile-select" value={profileID} on:change={event => chooseProfile(event.currentTarget.value)}>
+                    {#if draftProfile}<option value="">{t('customSetup')}</option>{/if}
+                    {#each profiles as item}<option value={item.id}>{displayProfileName(item)}</option>{/each}
+                  </select>
+                  {#if isCustomDeletable}
+                    <button type="button" class="compact-btn danger-action" disabled={deletingProfile || blocked} on:click={deleteSelectedProfile}>{t('deleteProfile')}</button>
+                  {/if}
+                </div>
+              </div>
+
+              {#if mode === 'concatenate'}
+                <div class="field full-width">
+                  <label for="concat-output">{t('output')}</label>
+                  <div class="inline-controls">
+                    <input id="concat-output" class="mono-input" bind:value={concatOutput} spellcheck="false" required placeholder={t('outputPending')} />
+                    {#if hasSelectOutputFile}
+                      <button type="button" class="compact-btn" disabled={enqueueing} on:click={browseConcatOutput}>{t('browseOutput')}</button>
+                    {/if}
+                  </div>
+                  <p class="hint">{t('concatHelp')}</p>
+                </div>
+              {/if}
+
+              <label>{t('container')}
+                <select value={profile?.container} on:change={event => chooseCapability('container', event.currentTarget.value)}>
+                  {#if profile && !containers.includes(profile.container)}<option value={profile.container} disabled>{profile.container} ({t('unavailable')})</option>{/if}
+                  {#each containers as value}<option value={value}>{value}</option>{/each}
+                </select>
+              </label>
+
+              <label>{t('videoEncoder')}
+                <select value={profile?.video_encoder} on:change={event => chooseCapability('video_encoder', event.currentTarget.value)}>
+                  {#if profile && !videoEncoderNames.includes(profile.video_encoder)}<option value={profile.video_encoder} disabled>{profile.video_encoder} ({t('unavailable')})</option>{/if}
+                  <option value="">{t('noVideo')}</option>
+                  <option value="copy" disabled={mode === 'concatenate'}>{t('streamCopy')}</option>
+                  {#if hwVideoEncoders.length}
+                    <optgroup label={t('hardwareGroup')}>
+                      {#each hwVideoEncoders as encoder}<option value={encoder.name}>{formatEncoderLabel(encoder)}</option>{/each}
+                    </optgroup>
+                  {/if}
+                  {#if swVideoEncoders.length}
+                    <optgroup label={t('softwareGroup')}>
+                      {#each swVideoEncoders as encoder}<option value={encoder.name}>{formatEncoderLabel(encoder)}</option>{/each}
+                    </optgroup>
+                  {/if}
+                </select>
+              </label>
+
+              <label>{t('audioEncoder')}
+                <select value={profile?.audio_encoder} on:change={event => chooseCapability('audio_encoder', event.currentTarget.value)}>
+                  {#if profile && !audioEncoderNames.includes(profile.audio_encoder)}<option value={profile.audio_encoder} disabled>{profile.audio_encoder} ({t('unavailable')})</option>{/if}
+                  <option value="">{t('noAudio')}</option>
+                  <option value="copy" disabled={mode === 'concatenate'}>{t('streamCopy')}</option>
+                  {#if hwAudioEncoders.length}
+                    <optgroup label={t('hardwareGroup')}>
+                      {#each hwAudioEncoders as encoder}<option value={encoder.name}>{formatEncoderLabel(encoder)}</option>{/each}
+                    </optgroup>
+                  {/if}
+                  {#if swAudioEncoders.length}
+                    <optgroup label={t('softwareGroup')}>
+                      {#each swAudioEncoders as encoder}<option value={encoder.name}>{formatEncoderLabel(encoder)}</option>{/each}
+                    </optgroup>
+                  {/if}
+                </select>
+              </label>
+
+              <div class="field">
+                <label for="hardware-decode">{t('hardwareDecode')}</label>
+                <select id="hardware-decode" bind:value={hardwareDecode}>
+                  <option value="auto">{t('decodeAuto')}</option>
+                  <option value="off">{t('decodeOff')}</option>
+                  {#if hardwareDecode.startsWith('backend:') && !decoderBackends.includes(hardwareDecode.slice(8))}
+                    <option value={hardwareDecode} disabled>{hardwareDecode.slice(8)} ({t('unavailable')})</option>
+                  {/if}
+                  {#each decoderBackends as backend}<option value={`backend:${backend}`}>{formatBackendName(backend)}</option>{/each}
+                </select>
+                {#if capabilities}
+                  <p class="hint hw-pill-line">
+                    <span class="pill" class:pill-success={decoderBackends.length > 0} class:pill-muted={decoderBackends.length === 0}>
+                      {decoderBackends.length > 0
+                        ? t('hwDetected', { backends: decoderBackends.map(formatBackendName).join(', ') })
+                        : t('hwNoneDetected')}
+                    </span>
+                  </p>
+                {/if}
+              </div>
+            </div>
+
+            <details class="advanced-section" bind:open={openStreams}>
+              <summary>
+                <span class="summary-label">{t('streams')}</span>
+                {#if activeStreamsCount > 0}<span class="pill pill-accent">{t('activeFilters', { count: activeStreamsCount })}</span>{/if}
+              </summary>
+              <div class="advanced-body">
+                <p class="hint">{t('streamHelp')}</p>
+                {#if mode === 'concatenate' && capabilities && !capabilities.concatSubtitles}
+                  <p class="hint">{t('concatSubtitleHelp')}</p>
+                {/if}
+                <div class="field-grid">
+                  {#if profile?.video_encoder}
+                    <label>{t('videoStream')}
+                      <select bind:value={videoStream}>
+                        <option value={null}>{t('automatic')}</option>
+                        {#each streamList.filter(stream => stream.type === 'video') as stream}<option value={stream.index}>{streamLabel(stream)}</option>{/each}
+                      </select>
+                    </label>
+                  {/if}
+                  {#if profile?.audio_encoder}
+                    <fieldset class="audio-streams">
+                      <legend>{t('audioStreams')}</legend>
+                      {#each streamList.filter(stream => stream.type === 'audio') as stream}
+                        <label class="check-field"><input type="checkbox" bind:group={audioStreams} value={stream.index} /><span>{streamLabel(stream)}</span></label>
+                      {/each}
+                    </fieldset>
+                  {/if}
+                  {#if profile?.video_encoder}
+                    <label>{t('subtitleStream')}
+                      <select bind:value={subtitleStream} on:change={() => { if (subtitleStream === null) subtitleMode = 'none' }}>
+                        <option value={null}>{t('none')}</option>
+                        {#each streamList.filter(stream => stream.type === 'subtitle') as stream}<option value={stream.index}>{streamLabel(stream)}</option>{/each}
+                      </select>
+                    </label>
+                    <label>{t('subtitle')}
+                      <select bind:value={subtitleMode} disabled={subtitleStream === null}>
+                        <option value="none">{t('none')}</option>
+                        <option value="copy" disabled={!subtitleCopyAllowed}>{t('copy')}</option>
+                        <option value="burn" disabled={!subtitleBurnAllowed}>{t('burn')}</option>
+                      </select>
+                    </label>
+                  {/if}
+                </div>
+              </div>
+            </details>
+
+            <details class="advanced-section" bind:open={openFilters}>
+              <summary>
+                <span class="summary-label">{t('filters')}</span>
+                {#if activeFiltersCount > 0}<span class="pill pill-accent">{t('activeFilters', { count: activeFiltersCount })}</span>{/if}
+              </summary>
+              <div class="advanced-body">
+                {#if activeFiltersCount > 0}
+                  <div class="advanced-toolbar">
+                    <button type="button" class="compact-btn" on:click={resetFilters}>{t('resetFilters')}</button>
+                  </div>
+                {/if}
+                <div class="field-grid">
+                  <label>{t('start')} ({t('seconds')})<input type="number" min="0" step="any" bind:value={trimStart} on:wheel={preventWheelNumber} /></label>
+                  <label>{t('end')} ({t('seconds')})<input type="number" min="0" step="any" bind:value={trimEnd} on:wheel={preventWheelNumber} /></label>
+                </div>
+                {#if profile?.video_encoder && !videoCopySelected}
+                  <h3 class="subsection-title">{t('crop')}</h3>
+                  <label class="check-field crop-toggle"><input type="checkbox" bind:checked={cropEnabled} /><span>{t('cropEnabled')}</span></label>
+                  {#if cropEnabled}
+                    <div class="field-grid four-columns">
+                      <label>{t('x')}<input type="number" min="0" step="1" bind:value={crop.x} on:wheel={preventWheelNumber} /></label>
+                      <label>{t('y')}<input type="number" min="0" step="1" bind:value={crop.y} on:wheel={preventWheelNumber} /></label>
+                      <label>{t('width')}<input type="number" min="2" step="2" bind:value={crop.width} on:wheel={preventWheelNumber} /></label>
+                      <label>{t('height')}<input type="number" min="2" step="2" bind:value={crop.height} on:wheel={preventWheelNumber} /></label>
+                    </div>
+                  {/if}
+                  <h3 class="subsection-title">{t('scale')}</h3>
+                  <p class="hint scale-hint">{t('scaleHelp')}</p>
+                  <div class="field-grid">
+                    <label>{t('width')}<input type="number" min="-2" step="2" bind:value={width} on:wheel={preventWheelNumber} /></label>
+                    <label>{t('height')}<input type="number" min="-2" step="2" bind:value={height} on:wheel={preventWheelNumber} /></label>
+                    <label>{t('fps')}<input bind:value={frameRate} placeholder="24000/1001" /></label>
+                    <label class="check-field field-align-end"><input type="checkbox" bind:checked={deinterlace} /><span>{t('deinterlace')}</span></label>
+                  </div>
+                {:else if videoCopySelected}
+                  <p class="hint">{t('copyIncompatibleFilters')}</p>
+                {/if}
+              </div>
+            </details>
+
+            <details class="advanced-section" bind:open={openOptions}>
+              <summary>
+                <span class="summary-label">{t('encoderOptions')}</span>
+                {#if activeOptionsCount > 0}<span class="pill pill-accent">{t('activeFilters', { count: activeOptionsCount })}</span>{/if}
+              </summary>
+              <div class="advanced-body">
+                <p class="hint">{t('encoderOptionsHelp')}</p>
+                <div class="field-grid">
+                  <label>{t('videoOptions')}<textarea class="mono-input" rows="3" bind:value={videoOptionsText} spellcheck="false" disabled={!profile?.video_encoder || videoCopySelected}></textarea></label>
+                  <label>{t('audioOptions')}<textarea class="mono-input" rows="3" bind:value={audioOptionsText} spellcheck="false" disabled={!profile?.audio_encoder || profile?.audio_encoder === 'copy'}></textarea></label>
+                </div>
+              </div>
+            </details>
+
+            <div class="profile-save">
+              <label for="profile-name">{t('profileName')}</label>
+              <div class="inline-controls">
+                <input id="profile-name" bind:value={profileName} />
+                <button type="button" disabled={blocked || savingProfile || !supportedSetup} on:click={saveProfile}>{savingProfile ? t('saving') : t('saveProfile')}</button>
+              </div>
+            </div>
+
+            {#if error && !pathEditor}
+              <p role="alert" class="message message-error error-detail">{error}</p>
+            {/if}
+            {#if notice}
+              <p role="status" class="message message-success">{notice}</p>
+            {/if}
+
+            <p class="hint">{t('outputHelp')}</p>
+            <div class="form-footer">
+              <button type="button" disabled={blocked || profilesLoading || !ready || !supportedSetup || enqueueing} on:click={() => enqueue(false)}>
+                {enqueueing ? t('enqueueing') : t('queueJobs')}
+              </button>
+              <button type="button" class="strong" disabled={blocked || profilesLoading || !ready || !supportedSetup || enqueueing} on:click={() => enqueue(true)}>
+                {enqueueing ? t('enqueueing') : t('addAndStart')}
+              </button>
+            </div>
+          </fieldset>
+        </section>
+      </aside>
+    {/if}
+  </div>
 </section>
+
+{#if overwritePrompt}
+  <div class="modal-backdrop" transition:fade={{ duration: reducedMotion ? 0 : 120 }}>
+    <button type="button" class="modal-scrim" tabindex="-1" aria-hidden="true" on:click={() => resolveOverwrite('cancel')}></button>
+    <div
+      class="modal-dialog"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="overwrite-title"
+      tabindex="-1"
+      bind:this={overwriteDialogEl}
+    >
+      <h2 id="overwrite-title">{t('overwriteTitle')}</h2>
+      <p>{t('confirmOverwrite')}</p>
+      <div class="modal-path" title={overwritePrompt.path}>{overwritePrompt.path}</div>
+      <div class="modal-actions">
+        <button type="button" on:click={() => resolveOverwrite('cancel')}>{t('cancel')}</button>
+        <button type="button" on:click={() => resolveOverwrite('skip')}>{t('skip')}</button>
+        {#if overwritePrompt.remaining > 1}
+          <button type="button" on:click={() => resolveOverwrite('replaceAll')}>{t('replaceAll')}</button>
+        {/if}
+        <button type="button" class="strong" on:click={() => resolveOverwrite('replace')}>{t('replace')}</button>
+      </div>
+    </div>
+  </div>
+{/if}
