@@ -1,17 +1,21 @@
 package jobs
 
 import (
+	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"ConvertGo/internal/config"
 	"ConvertGo/internal/ffmpeg"
+	"ConvertGo/internal/media"
 	"ConvertGo/internal/model"
 )
 
@@ -377,5 +381,426 @@ func waitForAll(t *testing.T, manager *Manager, count int, state model.JobState)
 			t.Fatalf("jobs did not reach %q: %+v", state, jobs)
 		case <-time.After(10 * time.Millisecond):
 		}
+	}
+}
+
+func TestAddWhileJobRunningDoesNotDeadlock(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test helper uses POSIX scripts")
+	}
+	dir := t.TempDir()
+	input1 := filepath.Join(dir, "in1.mp4")
+	input2 := filepath.Join(dir, "in2.mp4")
+	for _, p := range []string{input1, input2} {
+		if err := os.WriteFile(p, []byte("source"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	manager, err := NewManager(ffmpeg.NewEngine(partialSleepHelper(t), probeHelper(t)), 1, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job1, err := manager.Add(jobSpec(input1, filepath.Join(dir, "out1.mp4")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.StartQueue(); err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Shutdown()
+	waitForState(t, manager, job1.ID, model.JobRunning)
+	if !manager.HasActive() {
+		t.Fatal("HasActive() = false while job is running")
+	}
+
+	// Adding a second job while the sole encode slot is busy MUST return immediately without deadlocking.
+	done := make(chan error, 1)
+	go func() {
+		_, err := manager.Add(jobSpec(input2, filepath.Join(dir, "out2.mp4")))
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Add while busy failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Add deadlocked while maxConcurrent=1 encode was running")
+	}
+}
+
+func TestOutputReservationReleasedOnTerminalStatesAndIdempotentStartQueue(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test helper uses POSIX scripts")
+	}
+	dir := t.TempDir()
+	input := filepath.Join(dir, "in.mp4")
+	output := filepath.Join(dir, "out.mp4")
+	if err := os.WriteFile(input, []byte("source"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	probe := probeHelper(t)
+
+	// 1. Cancelled queued job releases output reservation immediately.
+	manager, err := NewManager(ffmpeg.NewEngine(successHelper(t), probe), 1, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	j1, err := manager.Add(jobSpec(input, output))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Cancel(j1.ID); err != nil {
+		t.Fatal(err)
+	}
+	// Re-adding to same output path WITHOUT removing j1 must succeed!
+	j2, err := manager.Add(jobSpec(input, output))
+	if err != nil {
+		t.Fatalf("output reservation not released after cancel: %v", err)
+	}
+
+	// Idempotent StartQueue: calling twice must succeed.
+	if err := manager.StartQueue(); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.StartQueue(); err != nil {
+		t.Fatalf("second StartQueue() returned error: %v", err)
+	}
+	defer manager.Shutdown()
+	waitForState(t, manager, j2.ID, model.JobCompleted)
+
+	// 2. Completed job releases output reservation (re-add with OverwriteConfirmed=true succeeds without removing j2).
+	spec3 := jobSpec(input, output)
+	spec3.OverwriteConfirmed = true
+	j3, err := manager.Add(spec3)
+	if err != nil {
+		t.Fatalf("output reservation not released after completion: %v", err)
+	}
+	waitForState(t, manager, j3.ID, model.JobCompleted)
+
+	// 3. Failed job releases output reservation.
+	failScript := executable(t, "#!/bin/sh\necho 'encoder boom' >&2\nexit 1\n")
+	failMgr, err := NewManager(ffmpeg.NewEngine(failScript, probe), 1, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer failMgr.Shutdown()
+	failOut := filepath.Join(dir, "fail.mp4")
+	jf, err := failMgr.Add(jobSpec(input, failOut))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := failMgr.StartQueue(); err != nil {
+		t.Fatal(err)
+	}
+	waitForState(t, failMgr, jf.ID, model.JobFailed)
+	if _, err := failMgr.Add(jobSpec(input, failOut)); err != nil {
+		t.Fatalf("output reservation not released after failure: %v", err)
+	}
+}
+
+func TestRetryJobCancelAllAndClearFinished(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test helper uses POSIX scripts")
+	}
+	dir := t.TempDir()
+	input := filepath.Join(dir, "in.mp4")
+	if err := os.WriteFile(input, []byte("source"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	probe := probeHelper(t)
+
+	// Script fails on first run, succeeds on second run.
+	marker := filepath.Join(dir, "ran-once")
+	flaky := executable(t, "#!/bin/sh\nif [ ! -f '"+marker+"' ]; then\n  touch '"+marker+"'\n  echo 'transient error' >&2\n  exit 1\nfi\nfor arg do output=$arg; done\nprintf retried > \"$output\"\nprintf 'frame=1\\nout_time=00:00:01.000000\\nprogress=end\\n'\n")
+	manager, err := NewManager(ffmpeg.NewEngine(flaky, probe), 1, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Shutdown()
+	out1 := filepath.Join(dir, "retry.mp4")
+	j1, err := manager.Add(jobSpec(input, out1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.StartQueue(); err != nil {
+		t.Fatal(err)
+	}
+	waitForState(t, manager, j1.ID, model.JobFailed)
+
+	retried, err := manager.RetryJob(j1.ID)
+	if err != nil {
+		t.Fatalf("RetryJob failed: %v", err)
+	}
+	if retried.State != model.JobQueued || retried.Error != "" {
+		t.Fatalf("retried job state=%q err=%q", retried.State, retried.Error)
+	}
+	waitForState(t, manager, j1.ID, model.JobCompleted)
+	// Completed job cannot be retried.
+	if _, err := manager.RetryJob(j1.ID); err == nil {
+		t.Fatal("completed job was allowed to retry")
+	}
+
+	// CancelAll cancels both running and queued jobs.
+	slowMgr, err := NewManager(ffmpeg.NewEngine(partialSleepHelper(t), probe), 1, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer slowMgr.Shutdown()
+	a, err := slowMgr.Add(jobSpec(input, filepath.Join(dir, "a.mp4")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := slowMgr.Add(jobSpec(input, filepath.Join(dir, "b.mp4")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := slowMgr.StartQueue(); err != nil {
+		t.Fatal(err)
+	}
+	waitForState(t, slowMgr, a.ID, model.JobRunning)
+	if err := slowMgr.CancelAll(); err != nil {
+		t.Fatalf("CancelAll failed: %v", err)
+	}
+	waitForState(t, slowMgr, a.ID, model.JobCancelled)
+	waitForState(t, slowMgr, b.ID, model.JobCancelled)
+
+	// ClearFinished removes all cancelled jobs.
+	removed := slowMgr.ClearFinished()
+	if removed != 2 {
+		t.Fatalf("ClearFinished() = %d, want 2", removed)
+	}
+	if len(slowMgr.GetJobs()) != 0 {
+		t.Fatalf("jobs remaining after ClearFinished: %+v", slowMgr.GetJobs())
+	}
+	if slowMgr.HasActive() {
+		t.Fatal("HasActive() = true after all jobs cancelled & cleared")
+	}
+}
+
+func TestOrderedJobEventsNeverDeliverQueuedAfterRunning(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test helper uses POSIX scripts")
+	}
+	dir := t.TempDir()
+	probe := probeHelper(t)
+
+	var mu sync.Mutex
+	history := make(map[string][]model.JobState)
+	manager, err := NewManager(ffmpeg.NewEngine(successHelper(t), probe), min(2, runtime.NumCPU()), func(job model.Job) {
+		mu.Lock()
+		history[job.ID] = append(history[job.ID], job.State)
+		mu.Unlock()
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.StartQueue(); err != nil {
+		t.Fatal(err)
+	}
+
+	const count = 12
+	for i := 0; i < count; i++ {
+		in := filepath.Join(dir, fmt.Sprintf("in-%d.mp4", i))
+		out := filepath.Join(dir, fmt.Sprintf("out-%d.mp4", i))
+		if err := os.WriteFile(in, []byte("source"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := manager.Add(jobSpec(in, out)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitForAll(t, manager, count, model.JobCompleted)
+	manager.Shutdown()
+
+	orderRank := map[model.JobState]int{
+		model.JobQueued:    1,
+		model.JobProbing:   2,
+		model.JobRunning:   3,
+		model.JobCompleted: 4,
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for id, states := range history {
+		if len(states) != 4 {
+			t.Errorf("job %s observed states %v, want 4 transitions", id, states)
+			continue
+		}
+		for i := 1; i < len(states); i++ {
+			if orderRank[states[i]] <= orderRank[states[i-1]] {
+				t.Errorf("job %s out-of-order events: %v", id, states)
+			}
+		}
+	}
+}
+
+func TestValidateTargetRejectsDirAndInputAliasAndCropOverflowAndSameLayout(t *testing.T) {
+	dir := t.TempDir()
+	inFile := filepath.Join(dir, "movie.mp4")
+	if err := os.WriteFile(inFile, []byte("data"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	subDir := filepath.Join(dir, "out-dir")
+	if err := os.Mkdir(subDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateTarget(subDir, []string{inFile}); err == nil {
+		t.Fatal("existing directory accepted as output target")
+	}
+	if err := validateTarget(inFile, []string{inFile}); err == nil {
+		t.Fatal("input file accepted as output target")
+	}
+
+	// Crop overflow check against video dimensions.
+	info := media.MediaInfo{
+		DurationSeconds: 5,
+		Streams:         []media.StreamInfo{{Index: 0, Type: "video", Codec: "h264", Width: 1920, Height: 1080}},
+	}
+	overflowSpec := jobSpec(inFile, filepath.Join(dir, "out.mp4"))
+	overflowSpec.Crop = &model.CropRect{X: 1900, Y: 0, Width: 40, Height: 100}
+	if err := validateSpecForInput(overflowSpec, info); err == nil {
+		t.Fatal("out-of-bounds crop accepted")
+	}
+
+	// sameLayout ignores unselected cover art/data tracks and allows different source codecs.
+	spec := jobSpec(inFile, filepath.Join(dir, "joined.mp4"))
+	spec.Profile.AudioEncoder = "aac"
+	a := media.MediaInfo{Streams: []media.StreamInfo{
+		{Index: 0, Type: "video", Codec: "h264", Width: 1280, Height: 720},
+		{Index: 1, Type: "audio", Codec: "aac", Channels: 2},
+		{Index: 2, Type: "data", Codec: "tmcd"},
+		{Index: 3, Type: "attached_pic", Codec: "png"},
+	}}
+	b := media.MediaInfo{Streams: []media.StreamInfo{
+		{Index: 0, Type: "video", Codec: "hevc", Width: 1280, Height: 720},
+		{Index: 1, Type: "audio", Codec: "mp3", Channels: 2},
+	}}
+	if !sameLayout(spec, a, b) {
+		t.Fatal("sameLayout falsely rejected clips differing only in codec and unselected data/cover tracks")
+	}
+	bDiffSize := media.MediaInfo{Streams: []media.StreamInfo{
+		{Index: 0, Type: "video", Codec: "hevc", Width: 640, Height: 360},
+		{Index: 1, Type: "audio", Codec: "mp3", Channels: 2},
+	}}
+	if sameLayout(spec, a, bDiffSize) {
+		t.Fatal("sameLayout accepted different unscaled resolutions")
+	}
+	spec.Width, spec.Height = 640, 360
+	if !sameLayout(spec, a, bDiffSize) {
+		t.Fatal("sameLayout rejected different resolutions even though scale filter normalizes them")
+	}
+}
+
+func TestProgressThrottlingEmitsFirstAndFinalProgress(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test helper uses POSIX scripts")
+	}
+	dir := t.TempDir()
+	input, output := filepath.Join(dir, "in.mp4"), filepath.Join(dir, "out.mp4")
+	if err := os.WriteFile(input, []byte("source"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Emit 40 rapid progress blocks in a tight loop.
+	burst := executable(t, "#!/bin/sh\nfor arg do output=$arg; done\nprintf encoded > \"$output\"\ni=1\nwhile [ $i -le 40 ]; do\n  printf 'frame=%d\\nout_time_ms=%d\\nspeed=10x\\nprogress=continue\\n' \"$i\" \"$((i*10000))\"\n  i=$((i+1))\ndone\nprintf 'frame=41\\nout_time_ms=1000000\\nspeed=10x\\nprogress=end\\n'\n")
+	var progressCount atomic.Int32
+	var lastFrame atomic.Int64
+	manager, err := NewManager(ffmpeg.NewEngine(burst, probeHelper(t)), 1, nil, func(_ string, p model.Progress) {
+		progressCount.Add(1)
+		lastFrame.Store(p.Frame)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Shutdown()
+	j, err := manager.Add(jobSpec(input, output))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.StartQueue(); err != nil {
+		t.Fatal(err)
+	}
+	waitForState(t, manager, j.ID, model.JobCompleted)
+	if got := progressCount.Load(); got < 2 || got >= 40 {
+		t.Fatalf("throttled progress count = %d, want between 2 and 39", got)
+	}
+	if lastFrame.Load() != 41 {
+		t.Fatalf("final progress frame = %d, want 41", lastFrame.Load())
+	}
+}
+
+func TestManagerRealFFmpegSubtitleBurnInAndAudioOnly(t *testing.T) {
+	ffmpegPath, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("real ffmpeg not installed")
+	}
+	ffprobePath, err := exec.LookPath("ffprobe")
+	if err != nil {
+		t.Skip("real ffprobe not installed")
+	}
+	dir := t.TempDir()
+	subPath := filepath.Join(dir, "sub.srt")
+	if err := os.WriteFile(subPath, []byte("1\n00:00:00,000 --> 00:00:02,000\nBurn-in OK\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	input := filepath.Join(dir, "Director's Cut.mkv")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if out, err := exec.CommandContext(ctx, ffmpegPath,
+		"-y", "-hide_banner", "-v", "error",
+		"-f", "lavfi", "-i", "testsrc=duration=2:size=320x180:rate=10",
+		"-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+		"-i", subPath,
+		"-map", "0:v:0", "-map", "1:a:0", "-map", "2:s:0",
+		"-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-c:s", "srt",
+		input,
+	).CombinedOutput(); err != nil {
+		t.Fatalf("create test mkv: %v: %s", err, out)
+	}
+
+	engine := ffmpeg.NewEngine(ffmpegPath, ffprobePath)
+	manager, err := NewManager(engine, 1, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Shutdown()
+	if err := manager.StartQueue(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Job 1: Burn-in subtitle at global stream index 2 (subtitle ordinal 0) with apostrophe filename.
+	subIdx := 2
+	burnOut := filepath.Join(dir, "burned.mp4")
+	jBurn, err := manager.Add(model.JobSpec{
+		Mode:           model.JobModeIndividual,
+		Inputs:         []string{input},
+		OutputPath:     burnOut,
+		Profile:        config.Profile{ID: "mp4", Name: "MP4", Container: "mp4", VideoEncoder: "libx264", AudioEncoder: "aac", VideoOptions: map[string]string{"preset": "ultrafast"}},
+		SubtitleStream: &subIdx,
+		SubtitleMode:   model.SubtitleModeBurn,
+	})
+	if err != nil {
+		t.Fatalf("Add subtitle burn job failed: %v", err)
+	}
+
+	// Job 2: Audio-only ADTS extraction from video file.
+	aacOut := filepath.Join(dir, "extracted.aac")
+	jAudio, err := manager.Add(model.JobSpec{
+		Mode:       model.JobModeIndividual,
+		Inputs:     []string{input},
+		OutputPath: aacOut,
+		Profile:    config.Profile{ID: "audio-aac", Name: "AAC", Container: "adts", AudioEncoder: "aac", AudioOptions: map[string]string{"b:a": "128k"}},
+	})
+	if err != nil {
+		t.Fatalf("Add audio-only job failed: %v", err)
+	}
+
+	waitForState(t, manager, jBurn.ID, model.JobCompleted)
+	waitForState(t, manager, jAudio.ID, model.JobCompleted)
+
+	if st, err := os.Stat(burnOut); err != nil || st.Size() == 0 {
+		t.Fatalf("burned output missing or empty: %v", err)
+	}
+	if st, err := os.Stat(aacOut); err != nil || st.Size() == 0 {
+		t.Fatalf("audio output missing or empty: %v", err)
 	}
 }

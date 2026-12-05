@@ -23,10 +23,20 @@ func DefaultFontFamily() string {
 }
 
 func environmentLocale() string {
-	for _, name := range []string{"LC_ALL", "LC_MESSAGES", "LANG"} {
-		if value := os.Getenv(name); value != "" {
-			return value
+	for _, name := range []string{"LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG"} {
+		value := strings.TrimSpace(os.Getenv(name))
+		if value == "" {
+			continue
 		}
+		if name == "LANGUAGE" {
+			for _, part := range strings.Split(value, ":") {
+				if part = strings.TrimSpace(part); part != "" {
+					return part
+				}
+			}
+			continue
+		}
+		return value
 	}
 	return ""
 }
@@ -40,7 +50,7 @@ func fontCatalog(families []string, cause error) ([]string, error) {
 	for _, family := range families {
 		family = strings.TrimSpace(family)
 		key := strings.ToLower(family)
-		if family != "" && !strings.HasPrefix(family, "@") && !seen[key] {
+		if family != "" && !strings.HasPrefix(family, "@") && !strings.HasPrefix(family, ".") && !seen[key] {
 			fonts = append(fonts, family)
 			seen[key] = true
 		}

@@ -12,7 +12,9 @@ func SystemLocale() string { return environmentLocale() }
 func ListFonts() ([]string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	data, err := exec.CommandContext(ctx, "fc-list", "--format=%{family[0]}\n").Output()
+	cmd := exec.CommandContext(ctx, "fc-list", "--format=%{family[0]}\n")
+	ConfigureCmd(cmd)
+	data, err := cmd.Output()
 	if ctx.Err() != nil {
 		err = ctx.Err()
 	}

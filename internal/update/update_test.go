@@ -8,14 +8,18 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func testKeys(t *testing.T) (ed25519.PublicKey, ed25519.PrivateKey) {
@@ -27,10 +31,9 @@ func testKeys(t *testing.T) (ed25519.PublicKey, ed25519.PrivateKey) {
 	return pub, priv
 }
 
-func testManifest(t *testing.T, priv ed25519.PrivateKey, data []byte) []byte {
+func signedTestManifest(t *testing.T, priv ed25519.PrivateKey, version string, assets []manifestAsset) []byte {
 	t.Helper()
-	sum := sha256.Sum256(data)
-	m := Manifest{Version: "v1.2.3", Assets: []manifestAsset{{OS: runtime.GOOS, Arch: runtime.GOARCH, Filename: "package", SHA256: fmt.Sprintf("%x", sum[:]), Size: int64(len(data))}}}
+	m := Manifest{Version: version, Assets: assets}
 	sig, err := signManifest(m, priv)
 	if err != nil {
 		t.Fatal(err)
@@ -41,6 +44,14 @@ func testManifest(t *testing.T, priv ed25519.PrivateKey, data []byte) []byte {
 		t.Fatal(err)
 	}
 	return b
+}
+
+func testManifest(t *testing.T, priv ed25519.PrivateKey, data []byte) []byte {
+	t.Helper()
+	sum := sha256.Sum256(data)
+	return signedTestManifest(t, priv, "v1.2.3", []manifestAsset{
+		{OS: runtime.GOOS, Arch: runtime.GOARCH, Filename: "package", SHA256: fmt.Sprintf("%x", sum[:]), Size: int64(len(data))},
+	})
 }
 
 func testServer(t *testing.T, handler http.Handler) *httptest.Server {
@@ -59,8 +70,13 @@ func sourceForTest(url string, pub ed25519.PublicKey, server *httptest.Server) U
 func TestCheckAndDownloadValidSignedManifest(t *testing.T) {
 	pub, priv := testKeys(t)
 	payload := []byte("valid package")
+	var mu sync.Mutex
+	var userAgents []string
 	var server *httptest.Server
 	server = testServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		userAgents = append(userAgents, r.Header.Get("User-Agent"))
+		mu.Unlock()
 		switch r.URL.Path {
 		case "/update-manifest.json":
 			_, _ = w.Write(testManifest(t, priv, payload))
@@ -85,6 +101,16 @@ func TestCheckAndDownloadValidSignedManifest(t *testing.T) {
 	}
 	if string(got) != string(payload) {
 		t.Fatalf("download = %q, want %q", got, payload)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(userAgents) != 2 {
+		t.Fatalf("expected 2 requests, got %d", len(userAgents))
+	}
+	for i, ua := range userAgents {
+		if ua != userAgent {
+			t.Errorf("request %d User-Agent = %q, want %q", i, ua, userAgent)
+		}
 	}
 }
 
@@ -138,13 +164,297 @@ func TestCheckRejectsDisallowedRedirect(t *testing.T) {
 	}
 }
 
+func TestCheckResolvesSiblingURLAfterRedirect(t *testing.T) {
+	pub, priv := testKeys(t)
+	payload := []byte("redirected-release-binary")
+	server := testServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/latest/update-manifest.json":
+			http.Redirect(w, r, "/releases/v1.2.3/update-manifest.json", http.StatusFound)
+		case "/releases/v1.2.3/update-manifest.json":
+			_, _ = w.Write(testManifest(t, priv, payload))
+		case "/releases/v1.2.3/package":
+			_, _ = w.Write(payload)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	source := sourceForTest(server.URL+"/latest", pub, server)
+	release, err := Check(context.Background(), "owner/repo", source)
+	if err != nil {
+		t.Fatalf("Check failed: %v", err)
+	}
+	wantURL := server.URL + "/releases/v1.2.3/package"
+	if len(release.Assets) != 1 || release.Assets[0].URL != wantURL {
+		t.Fatalf("asset URL = %v, want %q", release.Assets, wantURL)
+	}
+	dst := filepath.Join(t.TempDir(), "package")
+	if err := Download(context.Background(), release, RuntimeTarget{OS: runtime.GOOS, Arch: runtime.GOARCH}, dst); err != nil {
+		t.Fatalf("Download after redirect failed: %v", err)
+	}
+	got, err := os.ReadFile(dst)
+	if err != nil || string(got) != string(payload) {
+		t.Fatalf("downloaded=%q err=%v", got, err)
+	}
+}
+
+func TestSameOriginNormalizesDefaultPort443(t *testing.T) {
+	cases := []struct {
+		a, b string
+		want bool
+	}{
+		{"https://mirror.example/a", "https://mirror.example:443/b", true},
+		{"https://MIRROR.EXAMPLE:443/a", "https://mirror.example/b", true},
+		{"https://[::1]:443/a", "https://[::1]/b", true},
+		{"https://mirror.example:8443/a", "https://mirror.example/b", false},
+		{"https://mirror.example:8443/a", "https://mirror.example:8443/b", true},
+		{"https://mirror.example/a", "https://other.example/b", false},
+	}
+	for _, tc := range cases {
+		ua, err := url.Parse(tc.a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ub, err := url.Parse(tc.b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := sameOrigin(ua, ub); got != tc.want {
+			t.Errorf("sameOrigin(%q, %q) = %v, want %v", tc.a, tc.b, got, tc.want)
+		}
+	}
+}
+
+func TestCheckRejectsDuplicateTargetsAndDotFilenames(t *testing.T) {
+	pub, priv := testKeys(t)
+	sum := fmt.Sprintf("%x", sha256.Sum256([]byte("x")))
+
+	t.Run("duplicate targets", func(t *testing.T) {
+		body := signedTestManifest(t, priv, "v1.2.3", []manifestAsset{
+			{OS: runtime.GOOS, Arch: runtime.GOARCH, Filename: "pkg-a", SHA256: sum, Size: 1},
+			{OS: runtime.GOOS, Arch: runtime.GOARCH, Filename: "pkg-b", SHA256: sum, Size: 1},
+		})
+		server := testServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write(body)
+		}))
+		if _, err := Check(context.Background(), "owner/repo", sourceForTest(server.URL, pub, server)); err == nil || !strings.Contains(err.Error(), "duplicate") {
+			t.Fatalf("expected duplicate target error, got %v", err)
+		}
+	})
+
+	for _, badName := range []string{".", ".."} {
+		t.Run("filename_"+badName, func(t *testing.T) {
+			body := signedTestManifest(t, priv, "v1.2.3", []manifestAsset{
+				{OS: runtime.GOOS, Arch: runtime.GOARCH, Filename: badName, SHA256: sum, Size: 1},
+			})
+			server := testServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write(body)
+			}))
+			if _, err := Check(context.Background(), "owner/repo", sourceForTest(server.URL, pub, server)); err == nil {
+				t.Fatalf("manifest with filename %q was accepted", badName)
+			}
+			if _, err := siblingAssetURL("https://mirror.example/update-manifest.json", badName); err == nil {
+				t.Fatalf("siblingAssetURL accepted %q", badName)
+			}
+		})
+	}
+}
+
+func TestHTTPClientTimeoutSplitAndProxy(t *testing.T) {
+	source := UpdateSource{Kind: SourceGitHub}
+	checkClient, err := newHTTPClient(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if checkClient.Timeout != checkTimeout {
+		t.Fatalf("checkClient.Timeout = %s, want %s", checkClient.Timeout, checkTimeout)
+	}
+	dlClient, err := newDownloadHTTPClient(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dlClient.Timeout != 0 {
+		t.Fatalf("dlClient.Timeout = %s, want 0 (unbounded total duration)", dlClient.Timeout)
+	}
+	tr, ok := dlClient.Transport.(*http.Transport)
+	if !ok || tr.Proxy == nil {
+		t.Fatalf("expected download transport to respect environment proxy, got %#v", dlClient.Transport)
+	}
+}
+
+func TestDownloadStallTimeoutAndSlowProgress(t *testing.T) {
+	origStall := downloadStallTimeout
+	downloadStallTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { downloadStallTimeout = origStall })
+
+	t.Run("steady slow download exceeding stall window succeeds", func(t *testing.T) {
+		pub, priv := testKeys(t)
+		chunks := [][]byte{[]byte("chunk1-"), []byte("chunk2-"), []byte("chunk3-"), []byte("chunk4-"), []byte("chunk5")}
+		var payload []byte
+		for _, c := range chunks {
+			payload = append(payload, c...)
+		}
+		server := testServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/update-manifest.json" {
+				_, _ = w.Write(testManifest(t, priv, payload))
+				return
+			}
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(payload)))
+			flusher, _ := w.(http.Flusher)
+			for i, c := range chunks {
+				if i > 0 {
+					time.Sleep(55 * time.Millisecond)
+				}
+				_, _ = w.Write(c)
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}
+		}))
+		release, err := Check(context.Background(), "owner/repo", sourceForTest(server.URL, pub, server))
+		if err != nil {
+			t.Fatal(err)
+		}
+		dst := filepath.Join(t.TempDir(), "slow.pkg")
+		if err := Download(context.Background(), release, RuntimeTarget{OS: runtime.GOOS, Arch: runtime.GOARCH}, dst); err != nil {
+			t.Fatalf("steady slow download failed: %v", err)
+		}
+		got, err := os.ReadFile(dst)
+		if err != nil || string(got) != string(payload) {
+			t.Fatalf("got=%q err=%v", got, err)
+		}
+	})
+
+	t.Run("stalled download times out and cleans temp file", func(t *testing.T) {
+		pub, priv := testKeys(t)
+		payload := []byte("0123456789abcdef")
+		releaseConn := make(chan struct{})
+		t.Cleanup(func() { close(releaseConn) })
+		server := testServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/update-manifest.json" {
+				_, _ = w.Write(testManifest(t, priv, payload))
+				return
+			}
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(payload)))
+			_, _ = w.Write(payload[:4])
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			select {
+			case <-r.Context().Done():
+			case <-releaseConn:
+			}
+		}))
+		release, err := Check(context.Background(), "owner/repo", sourceForTest(server.URL, pub, server))
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := t.TempDir()
+		dst := filepath.Join(dir, "stalled.pkg")
+		err = Download(context.Background(), release, RuntimeTarget{OS: runtime.GOOS, Arch: runtime.GOARCH}, dst)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected stall DeadlineExceeded error, got %v", err)
+		}
+		entries, readErr := os.ReadDir(dir)
+		if readErr != nil || len(entries) != 0 {
+			t.Fatalf("temporary or partial file leaked after stall: %v err=%v", entries, readErr)
+		}
+	})
+
+	t.Run("caller cancellation returns context.Canceled", func(t *testing.T) {
+		pub, priv := testKeys(t)
+		payload := []byte("0123456789abcdef")
+		started := make(chan struct{})
+		releaseConn := make(chan struct{})
+		t.Cleanup(func() { close(releaseConn) })
+		server := testServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/update-manifest.json" {
+				_, _ = w.Write(testManifest(t, priv, payload))
+				return
+			}
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(payload)))
+			_, _ = w.Write(payload[:2])
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			close(started)
+			select {
+			case <-r.Context().Done():
+			case <-releaseConn:
+			}
+		}))
+		release, err := Check(context.Background(), "owner/repo", sourceForTest(server.URL, pub, server))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			<-started
+			cancel()
+		}()
+		dst := filepath.Join(t.TempDir(), "cancelled.pkg")
+		err = Download(ctx, release, RuntimeTarget{OS: runtime.GOOS, Arch: runtime.GOARCH}, dst)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	})
+}
+
+func TestDownloadReplacesExistingFileAndPreservesOnHashMismatch(t *testing.T) {
+	pub, priv := testKeys(t)
+	payload := []byte("verified-new-installer")
+	corrupt := false
+	server := testServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/update-manifest.json" {
+			_, _ = w.Write(testManifest(t, priv, payload))
+			return
+		}
+		if corrupt {
+			_, _ = w.Write([]byte("tampered-new-installer"))
+			return
+		}
+		_, _ = w.Write(payload)
+	}))
+	release, err := Check(context.Background(), "owner/repo", sourceForTest(server.URL, pub, server))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "installer.bin")
+	if err := os.WriteFile(dst, []byte("existing-old-installer"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	corrupt = true
+	if err := Download(context.Background(), release, RuntimeTarget{OS: runtime.GOOS, Arch: runtime.GOARCH}, dst); err == nil {
+		t.Fatal("corrupt payload accepted")
+	}
+	kept, err := os.ReadFile(dst)
+	if err != nil || string(kept) != "existing-old-installer" {
+		t.Fatalf("failed download modified existing destination: %q err=%v", kept, err)
+	}
+
+	corrupt = false
+	if err := Download(context.Background(), release, RuntimeTarget{OS: runtime.GOOS, Arch: runtime.GOARCH}, dst); err != nil {
+		t.Fatalf("overwrite existing destination failed: %v", err)
+	}
+	got, err := os.ReadFile(dst)
+	if err != nil || string(got) != string(payload) {
+		t.Fatalf("destination = %q, want %q (err=%v)", got, payload, err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 || entries[0].Name() != "installer.bin" {
+		t.Fatalf("unexpected files left in destination dir: %v err=%v", entries, err)
+	}
+}
+
 func TestMirrorSourceAllowsOnlyItsOriginAndGitHubReleaseHosts(t *testing.T) {
 	source := UpdateSource{Kind: SourceMirror, MirrorURL: "https://mirror.example"}
 	client, err := newHTTPClient(source)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, raw := range []string{"https://mirror.example/package", "https://github.com/owner/repo/releases/download/v1.2.3/app.zip", "https://release-assets.githubusercontent.com/package"} {
+	for _, raw := range []string{"https://mirror.example/package", "https://mirror.example:443/package", "https://github.com/owner/repo/releases/download/v1.2.3/app.zip", "https://release-assets.githubusercontent.com/package"} {
 		req, err := http.NewRequest(http.MethodGet, raw, nil)
 		if err != nil {
 			t.Fatal(err)
