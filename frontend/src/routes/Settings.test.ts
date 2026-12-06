@@ -162,4 +162,46 @@ describe('settings controls and error handling', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Save settings' }))
     expect(await screen.findByRole('alert')).toHaveProperty('textContent', 'Settings file is read-only')
   })
+
+  it('renders semantic settings cards with section icons, header version pill, narrow inputs, inline sleep status, and grouped update source controls', async () => {
+    const callbacks = props()
+    const view = render(Settings, callbacks)
+
+    const cards = Array.from(view.container.querySelectorAll('section.settings-card'))
+    expect(cards).toHaveLength(3)
+    for (const card of cards) {
+      const header = card.querySelector('.settings-card-header')
+      const title = header?.querySelector('h2.settings-card-title')
+      const icon = title?.querySelector('svg.section-icon')
+      const body = card.querySelector('fieldset.settings-card-body')
+      expect(header).toBeTruthy()
+      expect(title).toBeTruthy()
+      expect(icon?.getAttribute('aria-hidden')).toBe('true')
+      expect(body).toBeTruthy()
+    }
+
+    // Current version pill lives inside the Updates card header
+    const updatesCard = cards[2]
+    const versionPill = updatesCard.querySelector('.settings-card-header .version-pill')
+    expect(versionPill?.textContent).toBe('Current version: 1.0.0')
+
+    // Right-sized inputs carry narrow width classes
+    expect(screen.getByLabelText('Custom progress color').classList.contains('input-narrow-hex')).toBe(true)
+    expect(screen.getByLabelText('Maximum concurrent jobs').classList.contains('input-narrow-num')).toBe(true)
+
+    // Sleep status note is paired inside the preventSleep field column directly beneath the checkbox
+    const sleepCheckbox = screen.getByLabelText('Prevent sleep while encoding')
+    const sleepField = sleepCheckbox.closest('.field')
+    const sleepStatus = sleepField?.querySelector('p[role="status"].status-note-inline')
+    expect(sleepStatus?.textContent).toBe('Sleep prevention is inactive.')
+
+    // Update source select and reset button share the same inline-controls row
+    const sourceSelect = screen.getByLabelText('Update source')
+    const resetSourceBtn = screen.getByRole('button', { name: 'Restore default update source' })
+    expect(sourceSelect.closest('.inline-controls')).toBe(resetSourceBtn.closest('.inline-controls'))
+
+    // Version pill hides cleanly when currentVersion is empty
+    await view.rerender({ ...callbacks, currentVersion: '' })
+    expect(view.container.querySelector('.version-pill')).toBeNull()
+  })
 })

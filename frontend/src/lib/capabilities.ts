@@ -111,3 +111,92 @@ export function isHardwareEncoder(encoderName: string, capabilities: Capabilitie
   if (found) return found.hardware
   return /_(nvenc|videotoolbox|vaapi|qsv|amf|mf)$/i.test(encoderName)
 }
+
+const ENCODER_TO_CODEC: Record<string, string> = {
+  libx264: 'h264',
+  libx264rgb: 'h264',
+  libopenh264: 'h264',
+  h264: 'h264',
+  libx265: 'hevc',
+  libkvazaar: 'hevc',
+  hevc: 'hevc',
+  h265: 'hevc',
+  'libvpx-vp9': 'vp9',
+  vp9: 'vp9',
+  libvpx: 'vp8',
+  vp8: 'vp8',
+  libsvtav1: 'av1',
+  'libaom-av1': 'av1',
+  librav1e: 'av1',
+  av1: 'av1',
+  prores: 'prores',
+  prores_ks: 'prores',
+  prores_aw: 'prores',
+  mpeg2video: 'mpeg2video',
+  mpeg4: 'mpeg4',
+  mjpeg: 'mjpeg',
+}
+
+const HARDWARE_BACKEND_PRIORITY = ['nvenc', 'videotoolbox', 'qsv', 'vaapi', 'amf', 'mf'] as const
+
+const PREFERRED_SOFTWARE_ENCODERS: Record<string, readonly string[]> = {
+  h264: ['libx264', 'libopenh264', 'libx264rgb'],
+  hevc: ['libx265', 'libkvazaar'],
+  vp9: ['libvpx-vp9'],
+  vp8: ['libvpx'],
+  av1: ['libsvtav1', 'libaom-av1', 'librav1e'],
+  prores: ['prores_ks', 'prores', 'prores_aw'],
+}
+
+function canonicalVideoCodec(encoder: Pick<CodecCapability, 'name' | 'codec'>): string {
+  const codec = encoder.codec.trim().toLowerCase()
+  if (codec && ENCODER_TO_CODEC[codec]) return ENCODER_TO_CODEC[codec]
+
+  const name = encoder.name.trim().toLowerCase()
+  if (ENCODER_TO_CODEC[name]) return ENCODER_TO_CODEC[name]
+
+  const stripped = name.replace(/_(nvenc|videotoolbox|vaapi|qsv|amf|mf)$/i, '')
+  if (stripped && ENCODER_TO_CODEC[stripped]) return ENCODER_TO_CODEC[stripped]
+  if (codec) return codec
+  return stripped || name
+}
+
+function hardwareRank(encoder: CodecCapability): number {
+  const backend = (encoder.backend || encoderFamily(encoder.name)).toLowerCase()
+  const idx = HARDWARE_BACKEND_PRIORITY.indexOf(backend as (typeof HARDWARE_BACKEND_PRIORITY)[number])
+  return idx >= 0 ? idx : HARDWARE_BACKEND_PRIORITY.length
+}
+
+function softwareRank(encoder: CodecCapability, codec: string): number {
+  const preferred = PREFERRED_SOFTWARE_ENCODERS[codec]
+  if (!preferred) return Number.MAX_SAFE_INTEGER
+  const idx = preferred.indexOf(encoder.name.toLowerCase())
+  return idx >= 0 ? idx : preferred.length
+}
+
+export function findCounterpartEncoder(encoderName: string, capabilities: Capabilities | null): CodecCapability | null {
+  const trimmed = encoderName.trim()
+  if (!capabilities || !trimmed || trimmed === 'copy') return null
+
+  const current = capabilities.videoEncoders.find(item => item.name === trimmed)
+  const currentIsHardware = current ? current.hardware : isHardwareEncoder(trimmed, capabilities)
+  const targetCodec = canonicalVideoCodec(current ?? { name: trimmed, codec: '' })
+  if (!targetCodec) return null
+
+  const candidates = capabilities.videoEncoders.filter(
+    item => item.name !== trimmed && item.hardware === !currentIsHardware && canonicalVideoCodec(item) === targetCodec,
+  )
+  if (candidates.length === 0) return null
+
+  let best = candidates[0]
+  let bestRank = currentIsHardware ? softwareRank(best, targetCodec) : hardwareRank(best)
+  for (let i = 1; i < candidates.length; i++) {
+    const candidate = candidates[i]
+    const rank = currentIsHardware ? softwareRank(candidate, targetCodec) : hardwareRank(candidate)
+    if (rank < bestRank) {
+      best = candidate
+      bestRank = rank
+    }
+  }
+  return best
+}

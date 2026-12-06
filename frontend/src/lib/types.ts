@@ -82,12 +82,20 @@ export interface Progress {
   speed: number
 }
 
+export interface QueueStatus {
+  started: boolean
+  paused: boolean
+}
+
 export interface Job {
   id: string
   spec: JobSpec
   state: JobState
   progress: Progress
   error: string
+  inputSizeBytes?: number
+  outputSizeBytes?: number
+  elapsedMs?: number
 }
 
 export interface Release {

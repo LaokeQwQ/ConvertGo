@@ -1,19 +1,28 @@
 import { describe, expect, it } from 'vitest'
 import { parseEncoderOptions } from './encoder-options'
 import {
+  RESOLUTION_PRESETS,
+  applyAudioBitrate,
+  applyQualityTier,
   cleanInputPath,
   defaultConcatOutput,
   defaultOutput,
+  detectAudioBitrate,
+  detectQualityTier,
   formatBytes,
+  formatCompressionDelta,
+  formatContainerLabel,
+  formatElapsedMs,
   incompatibleInput,
   isLocalPath,
   makeSpec,
   middleTruncate,
   progressPercent,
+  qualityParamForEncoder,
   replaceOutputDirectory,
   validateConversion,
 } from './queue'
-import type { ConversionOptions } from './queue'
+import type { ConversionOptions, QualityTier } from './queue'
 import { media, profile, source } from '../test/fixtures'
 
 function options(overrides: Partial<ConversionOptions> = {}): ConversionOptions {
@@ -146,5 +155,104 @@ describe('local conversion request validation', () => {
     expect(parseEncoderOptions('crf=22\npreset=slow')).toEqual({ crf: '22', preset: 'slow' })
     expect(parseEncoderOptions('crf=22\ncrf=23')).toBeNull()
     expect(parseEncoderOptions('not-an-option')).toBeNull()
+  })
+
+  it('formats FFmpeg comma-separated container demuxer names into crisp uppercase badges', () => {
+    expect(formatContainerLabel('mov,mp4,m4a,3gp,3g2,mj2', '/media/clip.mp4')).toBe('MP4')
+    expect(formatContainerLabel('mov,mp4,m4a,3gp,3g2,mj2', '/media/clip.MOV')).toBe('MOV')
+    expect(formatContainerLabel('mov,mp4,m4a,3gp,3g2,mj2', '/media/song.m4a')).toBe('M4A')
+    expect(formatContainerLabel('mov,mp4,m4a,3gp,3g2,mj2')).toBe('MOV')
+    expect(formatContainerLabel('matroska,webm', '/media/movie.mkv')).toBe('MKV')
+    expect(formatContainerLabel('matroska,webm', '/media/clip.webm')).toBe('WEBM')
+    expect(formatContainerLabel('matroska,webm')).toBe('MKV')
+    expect(formatContainerLabel('mpegts', '/media/stream.ts')).toBe('TS')
+    expect(formatContainerLabel('ipod')).toBe('M4A')
+    expect(formatContainerLabel('adts')).toBe('AAC')
+    expect(formatContainerLabel('asf', '/media/clip.wmv')).toBe('WMV')
+    expect(formatContainerLabel('   ')).toBe('')
+  })
+
+  it('formats compression deltas and elapsed durations cleanly', () => {
+    expect(formatCompressionDelta(10 * 1024 ** 2, 2.9 * 1024 ** 2)).toEqual({
+      input: '10.0 MiB',
+      output: '2.9 MiB',
+      deltaPercent: -71,
+    })
+    expect(formatCompressionDelta(1000, 1120)).toEqual({
+      input: '1000 B',
+      output: '1.1 KiB',
+      deltaPercent: 12,
+    })
+    const nearZero = formatCompressionDelta(1000, 999)
+    expect(nearZero?.deltaPercent).toBe(0)
+    expect(Object.is(nearZero?.deltaPercent, -0)).toBe(false)
+    expect(formatCompressionDelta(0, 500)).toBeNull()
+    expect(formatCompressionDelta(500, 0)).toBeNull()
+    expect(formatCompressionDelta(undefined, 500)).toBeNull()
+    expect(formatCompressionDelta(-10, 500)).toBeNull()
+
+    expect(formatElapsedMs(undefined)).toBe('')
+    expect(formatElapsedMs(0)).toBe('')
+    expect(formatElapsedMs(-100)).toBe('')
+    expect(formatElapsedMs(450)).toBe('<1s')
+    expect(formatElapsedMs(1000)).toBe('00:00:01')
+    expect(formatElapsedMs(65_400)).toBe('00:01:05')
+    expect(formatElapsedMs(3_661_000)).toBe('01:01:01')
+  })
+
+  it('maps quality tiers across all supported encoder families while preserving unrelated options', () => {
+    const cases: Array<[string, string, Record<QualityTier, string>]> = [
+      ['libx264', 'crf', { high: '18', balanced: '23', compact: '28' }],
+      ['libx265', 'crf', { high: '22', balanced: '28', compact: '32' }],
+      ['libvpx-vp9', 'crf', { high: '26', balanced: '32', compact: '38' }],
+      ['h264_nvenc', 'cq', { high: '19', balanced: '24', compact: '30' }],
+      ['hevc_qsv', 'global_quality', { high: '20', balanced: '25', compact: '30' }],
+      ['h264_vaapi', 'qp', { high: '20', balanced: '25', compact: '30' }],
+      ['hevc_vaapi', 'qp', { high: '20', balanced: '25', compact: '30' }],
+      ['h264_videotoolbox', 'q:v', { high: '72', balanced: '60', compact: '48' }],
+    ]
+
+    for (const [encoder, key, values] of cases) {
+      expect(qualityParamForEncoder(encoder)).toEqual({ key, values })
+      for (const tier of ['high', 'balanced', 'compact'] as const) {
+        const applied = applyQualityTier(encoder, 'pix_fmt=yuv420p\nmovflags=+faststart\nb:v=0', tier)
+        expect(applied).toBe(`pix_fmt=yuv420p\nmovflags=+faststart\nb:v=0\n${key}=${values[tier]}`)
+        expect(detectQualityTier(encoder, applied)).toBe(tier)
+        expect(parseEncoderOptions(applied)).not.toBeNull()
+      }
+    }
+
+    // In-place update preserves surrounding lines and order
+    expect(applyQualityTier('libx264', 'pix_fmt=yuv420p\ncrf=23\nmovflags=+faststart', 'high'))
+      .toBe('pix_fmt=yuv420p\ncrf=18\nmovflags=+faststart')
+    // Dash/case normalization on detect & update
+    expect(detectQualityTier('libx264', '-CRF=28')).toBe('compact')
+    expect(applyQualityTier('libx264', '-crf=23\ncrf=28\nb:v=0', 'balanced')).toBe('crf=23\nb:v=0')
+    // Custom non-preset value returns null
+    expect(detectQualityTier('libx264', 'crf=20')).toBeNull()
+    // Unsupported encoders (including AMF and non-H.264/HEVC VAAPI lacking -qp) leave text unchanged
+    expect(qualityParamForEncoder('copy')).toBeNull()
+    expect(qualityParamForEncoder('mpeg4')).toBeNull()
+    expect(qualityParamForEncoder('hevc_amf')).toBeNull()
+    expect(qualityParamForEncoder('h264_amf')).toBeNull()
+    expect(qualityParamForEncoder('vp9_vaapi')).toBeNull()
+    expect(qualityParamForEncoder('av1_vaapi')).toBeNull()
+    expect(detectQualityTier('copy', 'crf=23')).toBeNull()
+    expect(applyQualityTier('copy', 'preset=fast', 'high')).toBe('preset=fast')
+  })
+
+  it('detects and applies audio bitrate options and exposes valid resolution presets', () => {
+    expect(detectAudioBitrate('')).toBeNull()
+    expect(detectAudioBitrate('ar=48000')).toBeNull()
+    expect(detectAudioBitrate('ar=48000\nb:a=192K')).toBe('192k')
+
+    expect(applyAudioBitrate('', '192k')).toBe('b:a=192k')
+    expect(applyAudioBitrate('ar=48000\nb:a=128k\nac=2', '256k')).toBe('ar=48000\nb:a=256k\nac=2')
+    expect(applyAudioBitrate('ar=48000\nb:a=128k', '')).toBe('ar=48000')
+
+    expect(RESOLUTION_PRESETS.map(preset => preset.id)).toEqual(['original', '2160p', '1080p', '720p', '480p'])
+    for (const preset of RESOLUTION_PRESETS) {
+      expect(validateConversion([source], options({ width: preset.width, height: preset.height }))).toBeNull()
+    }
   })
 })

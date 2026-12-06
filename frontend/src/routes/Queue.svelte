@@ -2,15 +2,23 @@
   import { onMount, tick } from 'svelte'
   import { flip } from 'svelte/animate'
   import { fade } from 'svelte/transition'
-  import { api, errorText, subscribeFiles, subscribeJobs } from '../lib/api'
+  import { api, errorText, subscribeFiles, subscribeJobs, subscribeQueueStatus } from '../lib/api'
   import { translator } from '../lib/i18n'
   import { parseEncoderOptions } from '../lib/encoder-options'
   import {
+    RESOLUTION_PRESETS,
+    applyAudioBitrate,
+    applyQualityTier,
     cleanInputPath,
     defaultConcatOutput,
     defaultOutput,
+    detectAudioBitrate,
+    detectQualityTier,
     fileName,
     formatBytes,
+    formatCompressionDelta,
+    formatContainerLabel,
+    formatElapsedMs,
     formatTime,
     incompatibleInputs,
     isLocalPath,
@@ -19,14 +27,28 @@
     parentDirectory,
     pathKey,
     progressPercent,
+    qualityParamForEncoder,
     replaceOutputDirectory,
     validateConversion,
   } from '../lib/queue'
-  import type { ConversionOptions } from '../lib/queue'
-  import type { Job, JobSpec, JobState, JobsSummary, Locale, MediaStream, Profile, Progress, SourceFile, ToastKind } from '../lib/types'
+  import type { ConversionOptions, QualityTier } from '../lib/queue'
+  import type {
+    Job,
+    JobSpec,
+    JobState,
+    JobsSummary,
+    Locale,
+    MediaStream,
+    Profile,
+    Progress,
+    QueueStatus,
+    SourceFile,
+    ToastKind,
+  } from '../lib/types'
   import {
     concatSubtitleModesAllowed,
     encoderFamily,
+    findCounterpartEncoder,
     formatBackendName,
     formatEncoderLabel,
     hardwareBackends,
@@ -46,6 +68,13 @@
   export let onFilesDropped: ((count: number) => void) | undefined = undefined
 
   type OverwriteDecision = 'replace' | 'replaceAll' | 'skip' | 'cancel'
+  type JobFilter = 'all' | 'active' | 'queued' | 'completed' | 'failed'
+
+  const EMPTY_FORMAT_PILLS = ['MP4', 'MKV', 'MOV', 'WebM', 'MP3', 'AAC', 'FLAC'] as const
+  const QUICK_AUDIO_PRESET_IDS = ['audio-aac', 'audio-mp3', 'audio-flac'] as const
+  const QUALITY_TIERS: readonly QualityTier[] = ['high', 'balanced', 'compact']
+  const AUDIO_BITRATE_PRESETS = ['128k', '192k', '320k'] as const
+  const LOSSY_AUDIO_ENCODERS = new Set(['aac', 'libfdk_aac', 'aac_at', 'libopus', 'libmp3lame', 'libvorbis', 'ac3', 'eac3'])
 
   let sources: SourceFile[] = []
   let jobs: Job[] = []
@@ -53,6 +82,8 @@
   let capabilities: Capabilities | null = null
   let draftProfile: Profile | null = null
   let profileID = ''
+  let queueStatus: QueueStatus = { started: false, paused: false }
+  let jobFilter: JobFilter = 'all'
   let loading = true
   let profilesLoading = true
   let loadError = ''
@@ -64,12 +95,16 @@
   let pathText = ''
   let enqueueing = false
   let starting = false
+  let pausing = false
+  let retryingFailed = false
   let clearingFinished = false
   let cancellingAll = false
   let deletingProfile = false
   let busyJobs = new Set<string>()
   let cancellingJobs = new Set<string>()
+  let retryingSingleJobs = new Set<string>()
   let retriedJobIds = new Set<string>()
+  let batchRetryTransitionedIds: Set<string> | null = null
   let profileName = ''
   let videoOptionsText = ''
   let audioOptionsText = ''
@@ -98,6 +133,7 @@
 
   let live = true
   let reducedMotion = false
+  let receivedQueueStatusEvent = false
   let loadQueueGen = 0
   let loadProfilesGen = 0
   let nextProbeToken = 0
@@ -109,6 +145,9 @@
   let pendingDrops: string[] = []
   let lastSummaryKey = ''
 
+  const hasGetQueueStatus = typeof api.getQueueStatus === 'function'
+  const hasPauseQueue = typeof api.pauseQueue === 'function'
+  const hasRetryFailed = typeof api.retryFailedJobs === 'function'
   const hasDeleteProfile = typeof api.deleteProfile === 'function'
   const hasRetryJob = typeof api.retryJob === 'function'
   const hasCancelAll = typeof api.cancelAllJobs === 'function'
@@ -212,6 +251,24 @@
     return text.split(/\r?\n/).filter(line => line.trim().length > 0).length
   }
 
+  function isAudioOnlySource(source: SourceFile): boolean {
+    return !!source.info && !source.info.streams.some(stream => stream.type === 'video') && source.info.streams.some(stream => stream.type === 'audio')
+  }
+
+  function sourceResolution(source: SourceFile): string {
+    const video = source.info?.streams.find(stream => stream.type === 'video' && stream.width && stream.height)
+    return video ? `${video.width}×${video.height}` : ''
+  }
+
+  function isAudioOnlyJob(item: Job): boolean {
+    return !item.spec.profile.video_encoder && !!item.spec.profile.audio_encoder
+  }
+
+  function qualityTierLabel(tier: QualityTier): string {
+    return tier === 'high' ? t('qualityHigh') : tier === 'balanced' ? t('qualityBalanced') : t('qualityCompact')
+  }
+
+  $: showEmpty = !loading && !loadError && !sources.length && !jobs.length
   $: profile = draftProfile || profiles.find(item => item.id === profileID)
   $: readySources = sources.filter(source => source.state === 'ready' && source.info)
   $: streamList = sources.find(source => source.info)?.info?.streams ?? []
@@ -223,11 +280,47 @@
   $: supportedSetup = !!profile && !!capabilities && supportedProfile(profile, capabilities)
   $: queuedCount = jobs.filter(job => job.state === 'queued').length
   $: activeCount = jobs.filter(job => job.state === 'running' || job.state === 'probing').length
+  $: completedCount = jobs.filter(job => job.state === 'completed').length
+  $: failedCount = jobs.filter(job => job.state === 'failed').length
   $: finishedCount = jobs.filter(job => isTerminalState(job.state)).length
+  $: if (jobs.length <= 1 && jobFilter !== 'all') jobFilter = 'all'
+  $: filteredJobs = jobs.filter(item => {
+    switch (jobFilter) {
+      case 'active': return item.state === 'running' || item.state === 'probing'
+      case 'queued': return item.state === 'queued'
+      case 'completed': return item.state === 'completed'
+      case 'failed': return item.state === 'failed'
+      default: return true
+    }
+  })
+  $: batchProgress = (() => {
+    if (jobs.length <= 1 || (activeCount === 0 && completedCount === 0)) return null
+    let units = 0
+    for (const item of jobs) {
+      if (item.state === 'completed') units += 1
+      else if (item.state === 'running' && (item.progress?.totalDuration || 0) > 0) {
+        units += progressPercent(item.progress.outTime, item.progress.totalDuration) / 100
+      }
+    }
+    return {
+      completed: completedCount,
+      total: jobs.length,
+      percent: Math.max(0, Math.min(100, (units / jobs.length) * 100)),
+    }
+  })()
+  $: totalSourcesSize = readySources.reduce((sum, source) => sum + (source.info?.sizeBytes || 0), 0)
+  $: totalSourcesDuration = readySources.reduce((sum, source) => sum + (source.info?.durationSeconds || 0), 0)
   $: hwVideoEncoders = capabilities ? capabilities.videoEncoders.filter(encoder => encoder.hardware) : []
   $: swVideoEncoders = capabilities ? capabilities.videoEncoders.filter(encoder => !encoder.hardware) : []
   $: hwAudioEncoders = capabilities ? capabilities.audioEncoders.filter(encoder => encoder.hardware) : []
   $: swAudioEncoders = capabilities ? capabilities.audioEncoders.filter(encoder => !encoder.hardware) : []
+  $: detectedHwBackends = capabilities
+    ? [...new Set([
+        ...capabilities.videoEncoders.filter(encoder => encoder.hardware && encoder.backend).map(encoder => encoder.backend),
+        ...capabilities.audioEncoders.filter(encoder => encoder.hardware && encoder.backend).map(encoder => encoder.backend),
+        ...capabilities.hardwareDecoders.filter(decoder => decoder.backend).map(decoder => decoder.backend),
+      ])].map(formatBackendName)
+    : []
   $: videoEncoderNames = capabilities ? ['', 'copy', ...capabilities.videoEncoders.map(encoder => encoder.name)] : []
   $: audioEncoderNames = capabilities ? ['', 'copy', ...capabilities.audioEncoders.map(encoder => encoder.name)] : []
   $: containers = capabilities?.containers ?? []
@@ -237,8 +330,25 @@
   $: subtitleBurnAllowed = concatSubtitleAllowed && !!profile?.video_encoder && profile.video_encoder !== 'copy' && subtitleSupported(readySources, subtitleStream, capabilities?.subtitleBurn ?? [])
   $: incompatiblePaths = mode === 'concatenate' ? incompatibleInputs(sources, options) : new Set<string>()
   $: allAudioOnly = ready && readySources.length > 0 && readySources.every(source => !source.info?.streams.some(stream => stream.type === 'video'))
+  $: quickAudioProfiles = QUICK_AUDIO_PRESET_IDS
+    .map(id => profiles.find(item => item.id === id))
+    .filter((item): item is Profile => Boolean(item))
   $: videoCopySelected = profile?.video_encoder === 'copy'
   $: isCustomDeletable = hasDeleteProfile && !draftProfile && profileID.startsWith('custom-')
+  $: activeQualitySpec = profile?.video_encoder && profile.video_encoder !== 'copy'
+    ? qualityParamForEncoder(profile.video_encoder)
+    : null
+  $: activeQualityTier = activeQualitySpec && profile?.video_encoder
+    ? detectQualityTier(profile.video_encoder, videoOptionsText)
+    : null
+  $: showAudioBitrateChips = !!profile?.audio_encoder && LOSSY_AUDIO_ENCODERS.has(profile.audio_encoder.toLowerCase())
+  $: activeAudioBitrate = showAudioBitrateChips ? detectAudioBitrate(audioOptionsText) : null
+  $: videoCounterpart = profile?.video_encoder
+    ? findCounterpartEncoder(profile.video_encoder, capabilities)
+    : null
+  $: activeResolutionPreset = RESOLUTION_PRESETS.find(
+    preset => Number(width) === preset.width && Number(height) === preset.height
+  )?.id ?? null
 
   $: activeStreamsCount =
     (videoStream !== null ? 1 : 0) +
@@ -316,6 +426,7 @@
       const allowRetry = retriedJobIds.has(incoming.id)
       if (allowRetry && !isTerminalState(incoming.state)) {
         retriedJobIds = new Set([...retriedJobIds].filter(id => id !== incoming.id))
+        batchRetryTransitionedIds?.add(incoming.id)
       }
       if (isTerminalState(incoming.state) && cancellingJobs.has(incoming.id)) {
         cancellingJobs = new Set([...cancellingJobs].filter(id => id !== incoming.id))
@@ -336,6 +447,19 @@
       if (blocked || !Array.isArray(paths) || paths.length === 0) return
       void addPaths(paths, true)
     })
+
+    const stopQueueStatus = typeof subscribeQueueStatus === 'function'
+      ? subscribeQueueStatus(status => {
+          receivedQueueStatusEvent = true
+          queueStatus = status
+        })
+      : () => {}
+
+    if (hasGetQueueStatus) {
+      void api.getQueueStatus().then(status => {
+        if (live && !receivedQueueStatusEvent) queueStatus = status
+      }).catch(() => {})
+    }
 
     const onKeyDown = (event: KeyboardEvent) => {
       if (!isVisible) return
@@ -377,6 +501,7 @@
       window.removeEventListener('keydown', onKeyDown)
       stopJobs()
       stopFiles()
+      stopQueueStatus()
     }
   })
 
@@ -401,6 +526,25 @@
     height = 0
     frameRate = ''
     deinterlace = false
+  }
+
+  function selectQualityTier(tier: QualityTier) {
+    if (!profile?.video_encoder || !activeQualitySpec) return
+    videoOptionsText = applyQualityTier(profile.video_encoder, videoOptionsText, tier)
+  }
+
+  function selectAudioBitrate(bitrate: string) {
+    audioOptionsText = applyAudioBitrate(audioOptionsText, bitrate)
+  }
+
+  function selectResolutionPreset(presetWidth: number, presetHeight: number) {
+    width = presetWidth
+    height = presetHeight
+  }
+
+  function switchVideoCounterpart() {
+    if (!videoCounterpart) return
+    chooseCapability('video_encoder', videoCounterpart.name)
   }
 
   async function loadQueue() {
@@ -856,6 +1000,7 @@
       if (added > 0) {
         if (autoStart) {
           await api.startQueue()
+          queueStatus = { started: true, paused: false }
         }
         notice = t('queueAdded')
         onToast?.('success', t('queueAdded'))
@@ -879,10 +1024,82 @@
     notice = ''
     try {
       await api.startQueue()
+      queueStatus = { started: true, paused: false }
     } catch (cause) {
       error = errorText(cause)
     } finally {
       starting = false
+    }
+  }
+
+  async function pauseQueue() {
+    if (!hasPauseQueue || blocked || pausing) return
+    pausing = true
+    error = ''
+    notice = ''
+    try {
+      await api.pauseQueue()
+      queueStatus = { started: queueStatus.started || activeCount > 0 || queuedCount > 0, paused: true }
+    } catch (cause) {
+      error = errorText(cause)
+    } finally {
+      pausing = false
+    }
+  }
+
+  async function retryAllFailed() {
+    if (!hasRetryFailed || blocked || retryingFailed || retryingSingleJobs.size > 0 || failedCount === 0) return
+    retryingFailed = true
+    error = ''
+    notice = ''
+    const failedIds = jobs.filter(item => item.state === 'failed').map(item => item.id)
+    const transitioned = new Set<string>()
+    batchRetryTransitionedIds = transitioned
+    retriedJobIds = new Set([...retriedJobIds, ...failedIds])
+    try {
+      const count = await api.retryFailedJobs()
+      if (!live) return
+      if (count > 0) {
+        try {
+          const refreshed = await api.getJobs()
+          if (live && Array.isArray(refreshed)) {
+            const refreshedById = new Map(refreshed.map(item => [item.id, item]))
+            const next: Job[] = jobs.map(existing => {
+              const incoming = refreshedById.get(existing.id)
+              if (!incoming) return existing
+              if (existing.state === 'running' && incoming.state === 'running') {
+                return (existing.progress?.outTime || 0) >= (incoming.progress?.outTime || 0) ? existing : incoming
+              }
+              if (existing.state === 'failed' && !transitioned.has(existing.id)) {
+                if (incoming.state !== 'failed' || incoming.error !== existing.error) {
+                  return incoming
+                }
+              }
+              return mergeJob(existing, incoming, false)
+            })
+            for (const incoming of refreshed) {
+              if (!jobs.some(item => item.id === incoming.id)) {
+                next.push(incoming)
+              }
+            }
+            jobs = next
+          }
+        } catch {
+          // Best-effort reconciliation; live job:changed events still apply.
+        }
+        if (!live) return
+        const message = t('retriedFailedToast', { count })
+        notice = message
+        onToast?.('info', message)
+      }
+    } catch (cause) {
+      if (live) error = errorText(cause)
+    } finally {
+      if (batchRetryTransitionedIds === transitioned) {
+        batchRetryTransitionedIds = null
+      }
+      retriedJobIds = new Set([...retriedJobIds].filter(id => !failedIds.includes(id)))
+      retryingFailed = false
     }
   }
 
@@ -919,7 +1136,11 @@
   }
 
   async function jobAction(job: Job, action: 'cancel' | 'remove' | 'retry') {
+    if (action === 'retry' && (!hasRetryJob || retryingFailed || retryingSingleJobs.has(job.id))) return
     busyJobs = new Set([...busyJobs, job.id])
+    if (action === 'retry') {
+      retryingSingleJobs = new Set([...retryingSingleJobs, job.id])
+    }
     error = ''
     try {
       if (action === 'cancel') {
@@ -944,6 +1165,9 @@
       if (action === 'retry') retriedJobIds = new Set([...retriedJobIds].filter(id => id !== job.id))
       error = errorText(cause)
     } finally {
+      if (action === 'retry') {
+        retryingSingleJobs = new Set([...retryingSingleJobs].filter(id => id !== job.id))
+      }
       busyJobs = new Set([...busyJobs].filter(id => id !== job.id))
     }
   }
@@ -958,13 +1182,13 @@
     }
   }
 
-  async function copyPath(path: string) {
+  async function copyText(text: string, successMessage: string) {
     try {
       if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-        await navigator.clipboard.writeText(path)
+        await navigator.clipboard.writeText(text)
       } else {
         const area = document.createElement('textarea')
-        area.value = path
+        area.value = text
         area.setAttribute('readonly', '')
         area.style.position = 'fixed'
         area.style.opacity = '0'
@@ -973,11 +1197,19 @@
         document.execCommand('copy')
         document.body.removeChild(area)
       }
-      notice = t('copied')
-      onToast?.('info', t('copied'))
+      notice = successMessage
+      onToast?.('info', successMessage)
     } catch (cause) {
       error = errorText(cause)
     }
+  }
+
+  async function copyPath(path: string) {
+    await copyText(path, t('copied'))
+  }
+
+  async function copyError(message: string) {
+    await copyText(message, t('errorCopied'))
   }
 
   async function saveProfile() {
@@ -1065,10 +1297,12 @@
       <h1 id="queue-title">{t('queueTitle')}</h1>
       <p>{t('queueIntro')}</p>
     </div>
-    <div class="button-row">
-      <button class="strong" disabled={blocked || picking || enqueueing} on:click={openFiles}>{t('addFiles')}</button>
-      <button aria-expanded={pathEditor} on:click={() => pathEditor = !pathEditor} disabled={blocked || enqueueing}>{t('pathsButton')}</button>
-    </div>
+    {#if !showEmpty}
+      <div class="button-row">
+        <button class="strong" disabled={blocked || picking || enqueueing} on:click={openFiles}>{t('addFiles')}</button>
+        <button type="button" aria-expanded={pathEditor} on:click={() => pathEditor = !pathEditor} disabled={blocked || enqueueing}>{t('pathsButton')}</button>
+      </div>
+    {/if}
   </header>
 
   {#if activeCount > 0 && sleepStatusError && !sleepWarningDismissed}
@@ -1103,12 +1337,38 @@
     </div>
   {/if}
 
-  {#if !loading && !loadError && !sources.length && !jobs.length}
+  {#if showEmpty}
     <div class="empty-state">
+      <div class="empty-icon" aria-hidden="true">
+        <svg viewBox="0 0 40 40" width="32" height="32" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="5" y="7" width="30" height="22" rx="3" />
+          <path d="M11 7v22M29 7v22M5 13h6M5 23h6M29 13h6M29 23h6" />
+          <path d="M20 22v-9M16.5 16.5L20 13l3.5 3.5" />
+          <path d="M13 33h14" />
+        </svg>
+      </div>
       <h2>{t('emptyTitle')}</h2>
       <p>{t('emptyHelp')}</p>
       <p class="empty-drop-hint">{t('emptyDropHint')}</p>
-      <button class="strong" on:click={openFiles} disabled={blocked || picking}>{t('addFiles')}</button>
+      <div class="empty-capabilities" aria-label={t('emptyFormatsLabel')}>
+        <div class="format-pills">
+          {#each EMPTY_FORMAT_PILLS as fmt}
+            <span class="pill pill-format">{fmt}</span>
+          {/each}
+        </div>
+        {#if detectedHwBackends.length > 0}
+          <p class="empty-hw-line">
+            <span class="pill pill-success">
+              <span class="status-dot" aria-hidden="true"></span>
+              {t('emptyHwReady', { backends: detectedHwBackends.join(', ') })}
+            </span>
+          </p>
+        {/if}
+      </div>
+      <div class="button-row empty-actions">
+        <button class="strong" on:click={openFiles} disabled={blocked || picking || enqueueing}>{t('addFiles')}</button>
+        <button type="button" aria-expanded={pathEditor} on:click={() => pathEditor = !pathEditor} disabled={blocked || enqueueing}>{t('pathsButton')}</button>
+      </div>
     </div>
   {/if}
 
@@ -1119,13 +1379,24 @@
     <p role="status" class="message message-success">{notice}</p>
   {/if}
 
-  <div class:queue-workspace={sources.length > 0}>
-    <div class="queue-primary">
+  {#if sources.length > 0 || jobs.length > 0}
+    <div class:queue-workspace={sources.length > 0}>
       {#if sources.length}
         <section class="source-section" aria-labelledby="sources-title">
           <div class="section-heading">
             <div>
-              <h2 id="sources-title">{t('sources')} <span class="count">{sources.length}</span></h2>
+              <div class="section-title-group">
+                <h2 id="sources-title">{t('sources')} <span class="count">{sources.length}</span></h2>
+                {#if readySources.length > 0}
+                  <span class="pill pill-muted batch-meta-pill">
+                    {t('batchSummary', {
+                      count: readySources.length,
+                      size: formatBytes(totalSourcesSize),
+                      duration: totalSourcesDuration > 0 ? formatTime(totalSourcesDuration) : t('unknown'),
+                    })}
+                  </span>
+                {/if}
+              </div>
               <p class="hint">{t('sourceHelp')}</p>
             </div>
             <div class="button-row">
@@ -1137,16 +1408,50 @@
           </div>
 
           {#if allAudioOnly && profile?.video_encoder}
-            <p class="inline-banner inline-banner-info" role="status">{t('audioOnlyHint')}</p>
+            <div class="inline-banner inline-banner-info audio-only-banner" role="status">
+              <span>{t('audioOnlyHint')}</span>
+              {#if quickAudioProfiles.length > 0}
+                <div class="quick-preset-actions" aria-label={t('quickAudioPresets')}>
+                  {#each quickAudioProfiles as audioProfile (audioProfile.id)}
+                    <button
+                      type="button"
+                      class="compact-btn chip-btn"
+                      disabled={enqueueing}
+                      on:click={() => chooseProfile(audioProfile.id)}
+                    >
+                      {displayProfileName(audioProfile)}
+                    </button>
+                  {/each}
+                </div>
+              {/if}
+            </div>
           {/if}
 
           <ol class="source-list">
             {#each sources as source, index (source.path)}
               {@const isIncompatible = incompatiblePaths.has(source.path)}
+              {@const isAudioSource = isAudioOnlySource(source)}
+              {@const containerBadge = source.info ? formatContainerLabel(source.info.container, source.path) : ''}
+              {@const resolution = sourceResolution(source)}
               <li class="source-row" animate:flip={{ duration: reducedMotion ? 0 : 180 }}>
                 <div class="source-heading">
                   <div class="source-title-group">
+                    <span class="media-icon" class:media-icon-audio={isAudioSource} class:media-icon-video={!isAudioSource} aria-hidden="true">
+                      {#if isAudioSource}
+                        <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                          <path d="M4 10v0M7 7v6M10 4v12M13 7v6M16 10v0" />
+                        </svg>
+                      {:else}
+                        <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                          <rect x="2.5" y="4" width="15" height="12" rx="2" />
+                          <path d="M6 4v12M14 4v12M2.5 8H6M2.5 12H6M14 8h3.5M14 12h3.5" />
+                        </svg>
+                      {/if}
+                    </span>
                     <strong title={source.path}>{fileName(source.path)}</strong>
+                    {#if containerBadge}
+                      <span class="pill pill-format">{containerBadge}</span>
+                    {/if}
                     {#if mode === 'concatenate' && source.state === 'ready' && sources.length > 1}
                       <span class="pill" class:pill-danger={isIncompatible} class:pill-success={!isIncompatible}>
                         {isIncompatible ? t('concatIncompatibleBadge') : t('concatCompatible')}
@@ -1159,7 +1464,7 @@
                     <button class="danger-action" disabled={enqueueing} aria-label={t('removeSource', { name: fileName(source.path) })} on:click={() => removeSource(source.path)}>{t('remove')}</button>
                   </div>
                 </div>
-                <p class="file-path" title={source.path}>{middleTruncate(source.path)}</p>
+                <p class="file-path" title={source.path}>{middleTruncate(parentDirectory(source.path) || source.path)}</p>
                 {#if source.state === 'probing'}
                   <div class="probe-status" role="status">
                     <div class="progress-track indeterminate progress-slim" aria-hidden="true"><div class="progress-fill"></div></div>
@@ -1172,12 +1477,19 @@
                     <button on:click={() => inspect(source.path)} disabled={enqueueing}>{t('retry')}</button>
                   </div>
                 {:else if source.info}
-                  <p class="media-summary">
-                    {source.info.container} · {t('duration')}: {source.info.durationSeconds > 0 ? formatTime(source.info.durationSeconds) : t('unknown')} · {t('size')}: {formatBytes(source.info.sizeBytes)}
-                  </p>
+                  <div class="media-meta-chips">
+                    {#if resolution}
+                      <span class="meta-chip">{resolution}</span>
+                    {/if}
+                    <span class="meta-chip">{t('duration')}: {source.info.durationSeconds > 0 ? formatTime(source.info.durationSeconds) : t('unknown')}</span>
+                    <span class="meta-chip">{t('size')}: {formatBytes(source.info.sizeBytes)}</span>
+                  </div>
                   <ul class="stream-summary">
                     {#each source.info.streams as stream}
-                      <li>{stream.type === 'video' ? t('video') : stream.type === 'audio' ? t('audio') : stream.type === 'subtitle' ? t('subtitle') : t('dataStream')} {streamLabel(stream)}</li>
+                      <li class={`stream-badge stream-badge-${stream.type}`}>
+                        <span class="stream-kind">{stream.type === 'video' ? t('video') : stream.type === 'audio' ? t('audio') : stream.type === 'subtitle' ? t('subtitle') : t('dataStream')}</span>
+                        <span>{streamLabel(stream)}</span>
+                      </li>
                     {/each}
                   </ul>
                   {#if mode === 'individual'}
@@ -1198,366 +1510,547 @@
         </section>
       {/if}
 
+      {#if sources.length}
+        <aside class="queue-inspector">
+          <section class="conversion-section" aria-labelledby="conversion-title">
+            <div class="conversion-header">
+              <h2 id="conversion-title">{t('conversion')}</h2>
+              <button type="button" class="compact-btn" on:click={loadProfiles} disabled={profilesLoading || enqueueing}>{t('refreshCapabilities')}</button>
+            </div>
+            <div class="conversion-body">
+              {#if profilesLoading || profileError || (!profilesLoading && capabilities && !profiles.length)}
+                <div class="conversion-notices">
+                  {#if profilesLoading}<p role="status" class="hint">{t('loadingProfiles')}</p>{/if}
+                  {#if profileError}
+                    <div class="row-alert" role="alert">
+                      <p class="error-detail">{profileError}</p>
+                      <button type="button" on:click={loadProfiles}>{t('retry')}</button>
+                    </div>
+                  {/if}
+                  {#if !profilesLoading && capabilities && !profiles.length}<p role="status" class="hint">{t('noProfiles')}</p>{/if}
+                </div>
+              {/if}
+
+              <fieldset disabled={enqueueing || savingProfile || profilesLoading || !capabilities} class="conversion-fieldset">
+                <div class="field-grid">
+                  <label>{t('mode')}
+                    <select bind:value={mode}>
+                      <option value="individual">{t('individual')}</option>
+                      <option value="concatenate">{t('concatenate')}</option>
+                    </select>
+                  </label>
+
+                  <div class="field">
+                    <label for="profile-select">{t('profile')}</label>
+                    <div class="inline-controls">
+                      <select id="profile-select" value={profileID} on:change={event => chooseProfile(event.currentTarget.value)}>
+                        {#if draftProfile}<option value="">{t('customSetup')}</option>{/if}
+                        {#each profiles as item}<option value={item.id}>{displayProfileName(item)}</option>{/each}
+                      </select>
+                      {#if isCustomDeletable}
+                        <button type="button" class="compact-btn danger-action" disabled={deletingProfile || blocked} on:click={deleteSelectedProfile}>{t('deleteProfile')}</button>
+                      {/if}
+                    </div>
+                  </div>
+
+                  {#if mode === 'concatenate'}
+                    <div class="field full-width">
+                      <label for="concat-output">{t('output')}</label>
+                      <div class="inline-controls">
+                        <input id="concat-output" class="mono-input" bind:value={concatOutput} spellcheck="false" required placeholder={t('outputPending')} />
+                        {#if hasSelectOutputFile}
+                          <button type="button" class="compact-btn" disabled={enqueueing} on:click={browseConcatOutput}>{t('browseOutput')}</button>
+                        {/if}
+                      </div>
+                      <p class="hint">{t('concatHelp')}</p>
+                    </div>
+                  {/if}
+
+                  <label>{t('container')}
+                    <select value={profile?.container} on:change={event => chooseCapability('container', event.currentTarget.value)}>
+                      {#if profile && !containers.includes(profile.container)}<option value={profile.container} disabled>{profile.container} ({t('unavailable')})</option>{/if}
+                      {#each containers as value}<option value={value}>{value}</option>{/each}
+                    </select>
+                  </label>
+
+                  <div class="field">
+                    <label for="hardware-decode">{t('hardwareDecode')}</label>
+                    <select id="hardware-decode" bind:value={hardwareDecode}>
+                      <option value="auto">{t('decodeAuto')}</option>
+                      <option value="off">{t('decodeOff')}</option>
+                      {#if hardwareDecode.startsWith('backend:') && !decoderBackends.includes(hardwareDecode.slice(8))}
+                        <option value={hardwareDecode} disabled>{hardwareDecode.slice(8)} ({t('unavailable')})</option>
+                      {/if}
+                      {#each decoderBackends as backend}<option value={`backend:${backend}`}>{formatBackendName(backend)}</option>{/each}
+                    </select>
+                    {#if capabilities}
+                      <p class="hint hw-pill-line">
+                        <span class="pill" class:pill-success={decoderBackends.length > 0} class:pill-muted={decoderBackends.length === 0}>
+                          {decoderBackends.length > 0
+                            ? t('hwDetected', { backends: decoderBackends.map(formatBackendName).join(', ') })
+                            : t('hwNoneDetected')}
+                        </span>
+                      </p>
+                    {/if}
+                  </div>
+
+                  <div class="field full-width">
+                    <div class="field-label-row">
+                      <label for="video-encoder">{t('videoEncoder')}</label>
+                      {#if videoCounterpart}
+                        <button type="button" class="counterpart-btn" on:click={switchVideoCounterpart}>
+                          {videoCounterpart.hardware
+                            ? t('switchToHardware', { encoder: videoCounterpart.name })
+                            : t('switchToSoftware', { encoder: videoCounterpart.name })}
+                        </button>
+                      {/if}
+                    </div>
+                    <select id="video-encoder" value={profile?.video_encoder} on:change={event => chooseCapability('video_encoder', event.currentTarget.value)}>
+                      {#if profile && !videoEncoderNames.includes(profile.video_encoder)}<option value={profile.video_encoder} disabled>{profile.video_encoder} ({t('unavailable')})</option>{/if}
+                      <option value="">{t('noVideo')}</option>
+                      <option value="copy" disabled={mode === 'concatenate'}>{t('streamCopy')}</option>
+                      {#if hwVideoEncoders.length}
+                        <optgroup label={t('hardwareGroup')}>
+                          {#each hwVideoEncoders as encoder}<option value={encoder.name}>{formatEncoderLabel(encoder)}</option>{/each}
+                        </optgroup>
+                      {/if}
+                      {#if swVideoEncoders.length}
+                        <optgroup label={t('softwareGroup')}>
+                          {#each swVideoEncoders as encoder}<option value={encoder.name}>{formatEncoderLabel(encoder)}</option>{/each}
+                        </optgroup>
+                      {/if}
+                    </select>
+                    {#if activeQualitySpec}
+                      <div class="quick-control-row">
+                        <span class="quick-control-label">
+                          {t('qualityPreset')}
+                          <span class="quick-param-key">{activeQualitySpec.key}</span>
+                        </span>
+                        <div class="chip-group" role="group" aria-label={t('qualityPreset')}>
+                          {#each QUALITY_TIERS as tier (tier)}
+                            <button
+                              type="button"
+                              class="chip-btn"
+                              class:active={activeQualityTier === tier}
+                              aria-pressed={activeQualityTier === tier}
+                              title={`${activeQualitySpec.key}=${activeQualitySpec.values[tier]}`}
+                              on:click={() => selectQualityTier(tier)}
+                            >
+                              {qualityTierLabel(tier)}
+                            </button>
+                          {/each}
+                        </div>
+                      </div>
+                    {/if}
+                  </div>
+
+                  <div class="field full-width">
+                    <label for="audio-encoder">{t('audioEncoder')}</label>
+                    <select id="audio-encoder" value={profile?.audio_encoder} on:change={event => chooseCapability('audio_encoder', event.currentTarget.value)}>
+                      {#if profile && !audioEncoderNames.includes(profile.audio_encoder)}<option value={profile.audio_encoder} disabled>{profile.audio_encoder} ({t('unavailable')})</option>{/if}
+                      <option value="">{t('noAudio')}</option>
+                      <option value="copy" disabled={mode === 'concatenate'}>{t('streamCopy')}</option>
+                      {#if hwAudioEncoders.length}
+                        <optgroup label={t('hardwareGroup')}>
+                          {#each hwAudioEncoders as encoder}<option value={encoder.name}>{formatEncoderLabel(encoder)}</option>{/each}
+                        </optgroup>
+                      {/if}
+                      {#if swAudioEncoders.length}
+                        <optgroup label={t('softwareGroup')}>
+                          {#each swAudioEncoders as encoder}<option value={encoder.name}>{formatEncoderLabel(encoder)}</option>{/each}
+                        </optgroup>
+                      {/if}
+                    </select>
+                    {#if showAudioBitrateChips}
+                      <div class="quick-control-row">
+                        <span class="quick-control-label">{t('audioBitrate')}</span>
+                        <div class="chip-group" role="group" aria-label={t('audioBitrate')}>
+                          {#each AUDIO_BITRATE_PRESETS as bitrate (bitrate)}
+                            <button
+                              type="button"
+                              class="chip-btn"
+                              class:active={activeAudioBitrate === bitrate}
+                              aria-pressed={activeAudioBitrate === bitrate}
+                              on:click={() => selectAudioBitrate(bitrate)}
+                            >
+                              {bitrate}
+                            </button>
+                          {/each}
+                        </div>
+                      </div>
+                    {/if}
+                  </div>
+                </div>
+
+                <details class="advanced-section" bind:open={openStreams}>
+                  <summary>
+                    <span class="summary-label">{t('streams')}</span>
+                    {#if activeStreamsCount > 0}<span class="pill pill-accent">{t('activeFilters', { count: activeStreamsCount })}</span>{/if}
+                  </summary>
+                  <div class="advanced-body">
+                    <p class="hint">{t('streamHelp')}</p>
+                    {#if mode === 'concatenate' && capabilities && !capabilities.concatSubtitles}
+                      <p class="hint">{t('concatSubtitleHelp')}</p>
+                    {/if}
+                    <div class="field-grid">
+                      {#if profile?.video_encoder}
+                        <label>{t('videoStream')}
+                          <select bind:value={videoStream}>
+                            <option value={null}>{t('automatic')}</option>
+                            {#each streamList.filter(stream => stream.type === 'video') as stream}<option value={stream.index}>{streamLabel(stream)}</option>{/each}
+                          </select>
+                        </label>
+                      {/if}
+                      {#if profile?.video_encoder}
+                        <label>{t('subtitleStream')}
+                          <select bind:value={subtitleStream} on:change={() => { if (subtitleStream === null) subtitleMode = 'none' }}>
+                            <option value={null}>{t('none')}</option>
+                            {#each streamList.filter(stream => stream.type === 'subtitle') as stream}<option value={stream.index}>{streamLabel(stream)}</option>{/each}
+                          </select>
+                        </label>
+                        <label>{t('subtitle')}
+                          <select bind:value={subtitleMode} disabled={subtitleStream === null}>
+                            <option value="none">{t('none')}</option>
+                            <option value="copy" disabled={!subtitleCopyAllowed}>{t('copy')}</option>
+                            <option value="burn" disabled={!subtitleBurnAllowed}>{t('burn')}</option>
+                          </select>
+                        </label>
+                      {/if}
+                      {#if profile?.audio_encoder}
+                        <fieldset class="audio-streams full-width">
+                          <legend>{t('audioStreams')}</legend>
+                          <div class="audio-streams-list">
+                            {#each streamList.filter(stream => stream.type === 'audio') as stream}
+                              <label class="check-field check-field-compact"><input type="checkbox" bind:group={audioStreams} value={stream.index} /><span>{streamLabel(stream)}</span></label>
+                            {/each}
+                          </div>
+                        </fieldset>
+                      {/if}
+                    </div>
+                  </div>
+                </details>
+
+                <div class="advanced-section-wrap">
+                  <details class="advanced-section" bind:open={openFilters}>
+                    <summary class:has-inline-action={activeFiltersCount > 0}>
+                      <span class="summary-label">{t('filters')}</span>
+                      {#if activeFiltersCount > 0}<span class="pill pill-accent">{t('activeFilters', { count: activeFiltersCount })}</span>{/if}
+                    </summary>
+                    <div class="advanced-body">
+                      <div class="field-grid">
+                        <label>{t('start')}<input type="number" min="0" step="any" bind:value={trimStart} on:wheel={preventWheelNumber} /></label>
+                        <label>{t('end')}<input type="number" min="0" step="any" bind:value={trimEnd} on:wheel={preventWheelNumber} /></label>
+                      </div>
+                      {#if profile?.video_encoder && !videoCopySelected}
+                        <h3 class="subsection-title">{t('crop')}</h3>
+                        <label class="check-field crop-toggle"><input type="checkbox" bind:checked={cropEnabled} /><span>{t('cropEnabled')}</span></label>
+                        {#if cropEnabled}
+                          <div class="field-grid four-columns">
+                            <label>{t('x')}<input type="number" min="0" step="1" bind:value={crop.x} on:wheel={preventWheelNumber} /></label>
+                            <label>{t('y')}<input type="number" min="0" step="1" bind:value={crop.y} on:wheel={preventWheelNumber} /></label>
+                            <label>{t('width')}<input type="number" min="2" step="2" bind:value={crop.width} on:wheel={preventWheelNumber} /></label>
+                            <label>{t('height')}<input type="number" min="2" step="2" bind:value={crop.height} on:wheel={preventWheelNumber} /></label>
+                          </div>
+                        {/if}
+                        <h3 class="subsection-title">{t('scale')}</h3>
+                        <p class="hint scale-hint">{t('scaleHelp')}</p>
+                        <div class="quick-control-row resolution-preset-row">
+                          <span class="quick-control-label">{t('resolutionPreset')}</span>
+                          <div class="chip-group" role="group" aria-label={t('resolutionPreset')}>
+                            {#each RESOLUTION_PRESETS as preset (preset.id)}
+                              <button
+                                type="button"
+                                class="chip-btn"
+                                class:active={activeResolutionPreset === preset.id}
+                                aria-pressed={activeResolutionPreset === preset.id}
+                                on:click={() => selectResolutionPreset(preset.width, preset.height)}
+                              >
+                                {preset.id === 'original' ? t('resolutionOriginal') : preset.id}
+                              </button>
+                            {/each}
+                          </div>
+                        </div>
+                        <div class="field-grid">
+                          <label>{t('width')}<input type="number" min="-2" step="2" bind:value={width} on:wheel={preventWheelNumber} /></label>
+                          <label>{t('height')}<input type="number" min="-2" step="2" bind:value={height} on:wheel={preventWheelNumber} /></label>
+                          <label>{t('fps')}<input bind:value={frameRate} placeholder="24000/1001" /></label>
+                          <label class="check-field field-align-end"><input type="checkbox" bind:checked={deinterlace} /><span>{t('deinterlace')}</span></label>
+                        </div>
+                      {:else if videoCopySelected}
+                        <p class="hint">{t('copyIncompatibleFilters')}</p>
+                      {/if}
+                    </div>
+                  </details>
+                  {#if activeFiltersCount > 0}
+                    <button type="button" class="compact-btn advanced-inline-reset" on:click={resetFilters}>{t('resetFilters')}</button>
+                  {/if}
+                </div>
+
+                <details class="advanced-section" bind:open={openOptions}>
+                  <summary>
+                    <span class="summary-label">{t('encoderOptions')}</span>
+                    {#if activeOptionsCount > 0}<span class="pill pill-accent">{t('activeFilters', { count: activeOptionsCount })}</span>{/if}
+                  </summary>
+                  <div class="advanced-body">
+                    <p class="hint">{t('encoderOptionsHelp')}</p>
+                    <div class="field-grid">
+                      <label>{t('videoOptions')}<textarea class="mono-input" rows="3" bind:value={videoOptionsText} spellcheck="false" disabled={!profile?.video_encoder || videoCopySelected}></textarea></label>
+                      <label>{t('audioOptions')}<textarea class="mono-input" rows="3" bind:value={audioOptionsText} spellcheck="false" disabled={!profile?.audio_encoder || profile?.audio_encoder === 'copy'}></textarea></label>
+                    </div>
+                  </div>
+                </details>
+
+                <div class="profile-save">
+                  <label for="profile-name">{t('profileName')}</label>
+                  <div class="inline-controls">
+                    <input id="profile-name" bind:value={profileName} />
+                    <button type="button" disabled={blocked || savingProfile || !supportedSetup} on:click={saveProfile}>{savingProfile ? t('saving') : t('saveProfile')}</button>
+                  </div>
+                </div>
+              </fieldset>
+            </div>
+
+            <div class="conversion-footer">
+              {#if error && !pathEditor}
+                <p role="alert" class="message message-error error-detail">{error}</p>
+              {/if}
+              {#if notice}
+                <p role="status" class="message message-success">{notice}</p>
+              {/if}
+              <p class="hint">{t('outputHelp')}</p>
+              <div class="form-footer">
+                <button type="button" disabled={blocked || profilesLoading || !ready || !supportedSetup || enqueueing || savingProfile} on:click={() => enqueue(false)}>
+                  {enqueueing ? t('enqueueing') : t('queueJobs')}
+                </button>
+                <button type="button" class="strong" disabled={blocked || profilesLoading || !ready || !supportedSetup || enqueueing || savingProfile} on:click={() => enqueue(true)}>
+                  {enqueueing ? t('enqueueing') : t('addAndStart')}
+                </button>
+              </div>
+            </div>
+          </section>
+        </aside>
+      {/if}
+
       {#if jobs.length}
         <section class="jobs-section" class:jobs-section-solo={!sources.length} aria-labelledby="jobs-title">
           <div class="section-heading">
-            <h2 id="jobs-title">{t('queuedJobs')} <span class="count">{jobs.length}</span></h2>
+            <div class="section-title-group">
+              <h2 id="jobs-title">{t('queuedJobs')} <span class="count">{jobs.length}</span></h2>
+              {#if queueStatus.paused}
+                <span class="status-pill status-paused">
+                  <span class="status-dot" aria-hidden="true"></span>
+                  {t('queuePaused')}
+                </span>
+              {:else if activeCount > 0 || (queueStatus.started && queuedCount > 0)}
+                <span class="status-pill status-running">
+                  <span class="status-dot" aria-hidden="true"></span>
+                  {t('queueRunning')}
+                </span>
+              {/if}
+            </div>
             <div class="button-row">
+              {#if hasRetryFailed && failedCount > 0}
+                <button type="button" class="compact-btn" disabled={blocked || retryingFailed || retryingSingleJobs.size > 0} on:click={retryAllFailed}>
+                  {retryingFailed ? t('retryingFailed') : t('retryFailed')}
+                </button>
+              {/if}
               {#if hasCancelAll && activeCount > 0}
                 <button type="button" class="compact-btn danger-action" disabled={blocked || cancellingAll} on:click={cancelAll}>{t('cancelAll')}</button>
               {/if}
               {#if hasClearFinished && finishedCount > 0}
                 <button type="button" class="compact-btn" disabled={clearingFinished} on:click={clearFinished}>{t('clearFinished')}</button>
               {/if}
-              <button
-                class="strong"
-                disabled={blocked || starting || loading || activeCount > 0 || queuedCount === 0}
-                on:click={startQueue}
-              >
-                {starting ? t('starting') : activeCount > 0 ? t('queueRunning') : t('startQueue')}
-              </button>
+              {#if hasPauseQueue && queueStatus.started && !queueStatus.paused && (activeCount > 0 || queuedCount > 0)}
+                <button type="button" disabled={blocked || pausing || loading} on:click={pauseQueue}>
+                  {t('pauseQueue')}
+                </button>
+              {:else if queueStatus.paused && queuedCount > 0}
+                <button type="button" class="strong" disabled={blocked || starting || loading} on:click={startQueue}>
+                  {starting ? t('starting') : t('resumeQueue')}
+                </button>
+              {:else}
+                <button
+                  type="button"
+                  class="strong"
+                  disabled={blocked || starting || loading || queuedCount === 0}
+                  on:click={startQueue}
+                >
+                  {starting ? t('starting') : t('startQueue')}
+                </button>
+              {/if}
             </div>
           </div>
 
-          <ol class="job-list">
-            {#each jobs as job (job.id)}
-              {@const isIndeterminate = job.state === 'probing' || (job.state === 'running' && !(job.progress?.totalDuration > 0))}
-              {@const percent = job.state === 'completed' ? 100 : progressPercent(job.progress?.outTime || 0, job.progress?.totalDuration || 0)}
-              {@const roundedPercent = Math.round(percent * 10) / 10}
-              {@const isBusy = busyJobs.has(job.id)}
-              {@const isCancelling = cancellingJobs.has(job.id)}
-              {@const badge = jobEncoderBadge(job)}
-              <li class={`job-row job-state-${job.state}`} class:encoding={job.state === 'running'}>
-                <div class="job-heading">
-                  <div class="job-name">
-                    <div class="job-title-line">
-                      <strong title={job.spec.outputPath}>{fileName(job.spec.outputPath)}</strong>
-                      <span class={`status-pill status-${job.state}`}>
-                        <span class="status-dot" aria-hidden="true"></span>
-                        {job.state === 'probing' ? t('probingBadge') : t(job.state)}
-                      </span>
-                      {#if badge}
-                        <span class="pill pill-muted">{badge}</span>
-                      {/if}
-                    </div>
-                    <p class="file-path" title={job.spec.outputPath}>{middleTruncate(job.spec.outputPath)}</p>
-                    <p class="hint job-meta">{displayProfileName(job.spec.profile)} · {t('fileCount', { count: job.spec.inputs.length })}</p>
+          {#if jobs.length > 1}
+            <div class="jobs-toolbar">
+              <div class="job-filter-bar" role="group" aria-label={t('queuedJobs')}>
+                <button type="button" class="filter-chip" class:active={jobFilter === 'all'} aria-pressed={jobFilter === 'all'} on:click={() => jobFilter = 'all'}>
+                  {t('filterAll')} <span class="filter-count">{jobs.length}</span>
+                </button>
+                <button type="button" class="filter-chip" class:active={jobFilter === 'active'} aria-pressed={jobFilter === 'active'} on:click={() => jobFilter = 'active'}>
+                  {t('filterActive')} <span class="filter-count">{activeCount}</span>
+                </button>
+                <button type="button" class="filter-chip" class:active={jobFilter === 'queued'} aria-pressed={jobFilter === 'queued'} on:click={() => jobFilter = 'queued'}>
+                  {t('filterQueued')} <span class="filter-count">{queuedCount}</span>
+                </button>
+                <button type="button" class="filter-chip" class:active={jobFilter === 'completed'} aria-pressed={jobFilter === 'completed'} on:click={() => jobFilter = 'completed'}>
+                  {t('filterCompleted')} <span class="filter-count">{completedCount}</span>
+                </button>
+                <button type="button" class="filter-chip" class:active={jobFilter === 'failed'} aria-pressed={jobFilter === 'failed'} on:click={() => jobFilter = 'failed'}>
+                  {t('filterFailed')} <span class="filter-count">{failedCount}</span>
+                </button>
+              </div>
+              {#if batchProgress}
+                <div class="batch-progress-summary">
+                  <div class="batch-progress-head">
+                    <span>{t('completed')} {batchProgress.completed}/{batchProgress.total}</span>
+                    <span class="progress-pct">{batchProgress.percent.toFixed(0)}%</span>
                   </div>
-                  <div class="row-actions">
-                    {#if job.state === 'running' || job.state === 'probing'}
-                      <button class="danger-action" disabled={isBusy || isCancelling} on:click={() => jobAction(job, 'cancel')}>
-                        {isCancelling ? t('cancelling') : t('cancel')}
-                      </button>
-                    {:else}
-                      {#if job.state === 'completed'}
-                        {#if hasRevealInFolder}
-                          <button type="button" on:click={() => revealOutput(job.spec.outputPath)}>{t('revealFile')}</button>
-                        {/if}
-                        <button type="button" on:click={() => copyPath(job.spec.outputPath)}>{t('copyPath')}</button>
-                      {/if}
-                      {#if (job.state === 'failed' || job.state === 'cancelled') && hasRetryJob}
-                        <button type="button" disabled={blocked || isBusy} on:click={() => jobAction(job, 'retry')}>{t('retry')}</button>
-                      {/if}
-                      <button class="danger-action" disabled={blocked || isBusy} on:click={() => jobAction(job, 'remove')}>{t('remove')}</button>
-                    {/if}
+                  <div class="progress-track progress-batch" class:completed={batchProgress.completed === batchProgress.total} aria-hidden="true">
+                    <div class="progress-fill" style={`--progress: ${batchProgress.percent / 100}`}></div>
                   </div>
                 </div>
+              {/if}
+            </div>
+          {/if}
 
-                {#if job.state === 'probing' || job.state === 'running' || job.state === 'completed'}
-                  <div class="progress-line">
-                    <div
-                      class="progress-track"
-                      class:indeterminate={isIndeterminate}
-                      class:completed={job.state === 'completed'}
-                      role="progressbar"
-                      aria-valuemin={0}
-                      aria-valuemax={100}
-                      aria-valuenow={isIndeterminate ? undefined : roundedPercent}
-                      aria-label={`${fileName(job.spec.outputPath)}: ${job.state === 'probing' ? t('probingBadge') : t(job.state)}`}
-                    >
-                      <div class="progress-fill" style={`--progress: ${isIndeterminate ? 0.35 : percent / 100}`}></div>
+          {#if filteredJobs.length === 0}
+            <p class="empty-filter-state" role="status">{t('noMatchingJobs')}</p>
+          {:else}
+            <ol class="job-list">
+              {#each filteredJobs as job (job.id)}
+                {@const isIndeterminate = job.state === 'probing' || (job.state === 'running' && !(job.progress?.totalDuration > 0))}
+                {@const percent = job.state === 'completed' ? 100 : progressPercent(job.progress?.outTime || 0, job.progress?.totalDuration || 0)}
+                {@const roundedPercent = Math.round(percent * 10) / 10}
+                {@const isBusy = busyJobs.has(job.id)}
+                {@const isCancelling = cancellingJobs.has(job.id)}
+                {@const badge = jobEncoderBadge(job)}
+                {@const isAudioJob = isAudioOnlyJob(job)}
+                {@const compression = job.state === 'completed' ? formatCompressionDelta(job.inputSizeBytes, job.outputSizeBytes) : null}
+                {@const elapsed = job.state === 'completed' ? formatElapsedMs(job.elapsedMs) : ''}
+                <li class={`job-row job-state-${job.state}`} class:encoding={job.state === 'running'}>
+                  <div class="job-heading">
+                    <div class="job-name">
+                      <div class="job-title-line">
+                        <span class="media-icon" class:media-icon-audio={isAudioJob} class:media-icon-video={!isAudioJob} aria-hidden="true">
+                          {#if isAudioJob}
+                            <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                              <path d="M4 10v0M7 7v6M10 4v12M13 7v6M16 10v0" />
+                            </svg>
+                          {:else}
+                            <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                              <rect x="2.5" y="4" width="15" height="12" rx="2" />
+                              <path d="M6 4v12M14 4v12M2.5 8H6M2.5 12H6M14 8h3.5M14 12h3.5" />
+                            </svg>
+                          {/if}
+                        </span>
+                        <strong title={job.spec.outputPath}>{fileName(job.spec.outputPath)}</strong>
+                        <span class={`status-pill status-${job.state}`}>
+                          <span class="status-dot" aria-hidden="true"></span>
+                          {job.state === 'probing' ? t('probingBadge') : t(job.state)}
+                        </span>
+                        {#if badge}
+                          <span class="pill pill-muted">{badge}</span>
+                        {/if}
+                      </div>
+                      <p class="file-path" title={job.spec.outputPath}>{middleTruncate(parentDirectory(job.spec.outputPath) || job.spec.outputPath)}</p>
+                      <p class="hint job-meta">{displayProfileName(job.spec.profile)} · {t('fileCount', { count: job.spec.inputs.length })}</p>
                     </div>
-                    {#if !isIndeterminate}
-                      <span class="progress-pct">{percent.toFixed(1)}%</span>
-                    {/if}
-                  </div>
-                {/if}
-
-                {#if job.state === 'running'}
-                  <div class="progress-details">
-                    <span>{t('encoded')}: {formatTime((job.progress?.outTime || 0) / 1e9)}</span>
-                    {#if job.progress?.speed > 0}
-                      <span>{t('speed')}: {job.progress.speed.toFixed(2)}×</span>
-                      {#if job.progress.totalDuration > 0}
-                        <span>{t('remaining')}: {formatTime(Math.max(0, (job.progress.totalDuration - job.progress.outTime) / 1e9 / job.progress.speed))}</span>
+                    <div class="row-actions">
+                      {#if job.state === 'running' || job.state === 'probing'}
+                        <button class="danger-action" disabled={isBusy || isCancelling} on:click={() => jobAction(job, 'cancel')}>
+                          {isCancelling ? t('cancelling') : t('cancel')}
+                        </button>
+                      {:else}
+                        {#if job.state === 'completed'}
+                          {#if hasRevealInFolder}
+                            <button type="button" on:click={() => revealOutput(job.spec.outputPath)}>{t('revealFile')}</button>
+                          {/if}
+                          <button type="button" on:click={() => copyPath(job.spec.outputPath)}>{t('copyPath')}</button>
+                        {/if}
+                        {#if (job.state === 'failed' || job.state === 'cancelled') && hasRetryJob}
+                          <button type="button" disabled={blocked || isBusy || retryingFailed} on:click={() => jobAction(job, 'retry')}>{t('retry')}</button>
+                        {/if}
+                        <button class="danger-action" disabled={blocked || isBusy} on:click={() => jobAction(job, 'remove')}>{t('remove')}</button>
                       {/if}
+                    </div>
+                  </div>
+
+                  {#if job.state === 'probing' || job.state === 'running' || job.state === 'completed'}
+                    <div class="progress-line">
+                      <div
+                        class="progress-track"
+                        class:indeterminate={isIndeterminate}
+                        class:completed={job.state === 'completed'}
+                        role="progressbar"
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-valuenow={isIndeterminate ? undefined : roundedPercent}
+                        aria-label={`${fileName(job.spec.outputPath)}: ${job.state === 'probing' ? t('probingBadge') : t(job.state)}`}
+                      >
+                        <div class="progress-fill" style={`--progress: ${isIndeterminate ? 0.35 : percent / 100}`}></div>
+                      </div>
+                      {#if !isIndeterminate}
+                        <span class="progress-pct">{percent.toFixed(1)}%</span>
+                      {/if}
+                    </div>
+                  {/if}
+
+                  {#if job.state === 'running'}
+                    <div class="progress-details">
+                      <span>{t('encoded')}: {formatTime((job.progress?.outTime || 0) / 1e9)}</span>
+                      {#if job.progress?.speed > 0}
+                        <span>{t('speed')}: {job.progress.speed.toFixed(2)}×</span>
+                        {#if job.progress.totalDuration > 0}
+                          <span>{t('remaining')}: {formatTime(Math.max(0, (job.progress.totalDuration - job.progress.outTime) / 1e9 / job.progress.speed))}</span>
+                        {/if}
+                      {/if}
+                    </div>
+                  {/if}
+                  {#if job.state === 'completed'}
+                    {#if compression || elapsed}
+                      <div class="job-completion-stats">
+                        {#if compression}
+                          <span class="compression-stat" title={t('sizeSavings')}>
+                            <span>{compression.input} → {compression.output}</span>
+                            <span class="pill" class:pill-success={compression.deltaPercent <= 0} class:pill-warning={compression.deltaPercent > 0}>
+                              {compression.deltaPercent > 0 ? `+${compression.deltaPercent}%` : `${compression.deltaPercent}%`}
+                            </span>
+                          </span>
+                        {/if}
+                        {#if compression && elapsed}
+                          <span class="meta-sep" aria-hidden="true">·</span>
+                        {/if}
+                        {#if elapsed}
+                          <span class="elapsed-stat">{t('elapsedTime')} {elapsed}</span>
+                        {/if}
+                      </div>
+                    {:else}
+                      <p class="job-note">{t('completedHelp')}</p>
                     {/if}
-                  </div>
-                {/if}
-                {#if job.state === 'completed'}
-                  <p class="job-note">{t('completedHelp')}</p>
-                {/if}
-                {#if job.state === 'failed'}
-                  <div class="row-alert" role="alert">
-                    <p class="error-detail">{job.error}</p>
-                    <p>{t('failedHelp')}</p>
-                  </div>
-                {/if}
-                {#if job.state === 'cancelled'}
-                  <p class="job-note">{t('cancelledHelp')}</p>
-                {/if}
-              </li>
-            {/each}
-          </ol>
+                  {/if}
+                  {#if job.state === 'failed'}
+                    <div class="row-alert" role="alert">
+                      <div class="row-alert-head">
+                        <p class="error-detail">{job.error}</p>
+                        {#if job.error}
+                          <button type="button" class="compact-btn" on:click={() => copyError(job.error)}>{t('copyError')}</button>
+                        {/if}
+                      </div>
+                      <p>{t('failedHelp')}</p>
+                    </div>
+                  {/if}
+                  {#if job.state === 'cancelled'}
+                    <p class="job-note">{t('cancelledHelp')}</p>
+                  {/if}
+                </li>
+              {/each}
+            </ol>
+          {/if}
         </section>
       {/if}
     </div>
-
-    {#if sources.length}
-      <aside class="queue-inspector">
-        <section class="conversion-section" aria-labelledby="conversion-title">
-          <div class="section-heading">
-            <h2 id="conversion-title">{t('conversion')}</h2>
-            <button type="button" class="compact-btn" on:click={loadProfiles} disabled={profilesLoading || enqueueing}>{t('refreshCapabilities')}</button>
-          </div>
-          {#if profilesLoading}<p role="status" class="hint">{t('loadingProfiles')}</p>{/if}
-          {#if profileError}
-            <div class="row-alert" role="alert">
-              <p class="error-detail">{profileError}</p>
-              <button type="button" on:click={loadProfiles}>{t('retry')}</button>
-            </div>
-          {/if}
-          {#if !profilesLoading && capabilities && !profiles.length}<p role="status" class="hint">{t('noProfiles')}</p>{/if}
-
-          <fieldset disabled={enqueueing || savingProfile || profilesLoading || !capabilities}>
-            <div class="field-grid">
-              <label>{t('mode')}
-                <select bind:value={mode}>
-                  <option value="individual">{t('individual')}</option>
-                  <option value="concatenate">{t('concatenate')}</option>
-                </select>
-              </label>
-
-              <div class="field">
-                <label for="profile-select">{t('profile')}</label>
-                <div class="inline-controls">
-                  <select id="profile-select" value={profileID} on:change={event => chooseProfile(event.currentTarget.value)}>
-                    {#if draftProfile}<option value="">{t('customSetup')}</option>{/if}
-                    {#each profiles as item}<option value={item.id}>{displayProfileName(item)}</option>{/each}
-                  </select>
-                  {#if isCustomDeletable}
-                    <button type="button" class="compact-btn danger-action" disabled={deletingProfile || blocked} on:click={deleteSelectedProfile}>{t('deleteProfile')}</button>
-                  {/if}
-                </div>
-              </div>
-
-              {#if mode === 'concatenate'}
-                <div class="field full-width">
-                  <label for="concat-output">{t('output')}</label>
-                  <div class="inline-controls">
-                    <input id="concat-output" class="mono-input" bind:value={concatOutput} spellcheck="false" required placeholder={t('outputPending')} />
-                    {#if hasSelectOutputFile}
-                      <button type="button" class="compact-btn" disabled={enqueueing} on:click={browseConcatOutput}>{t('browseOutput')}</button>
-                    {/if}
-                  </div>
-                  <p class="hint">{t('concatHelp')}</p>
-                </div>
-              {/if}
-
-              <label>{t('container')}
-                <select value={profile?.container} on:change={event => chooseCapability('container', event.currentTarget.value)}>
-                  {#if profile && !containers.includes(profile.container)}<option value={profile.container} disabled>{profile.container} ({t('unavailable')})</option>{/if}
-                  {#each containers as value}<option value={value}>{value}</option>{/each}
-                </select>
-              </label>
-
-              <label>{t('videoEncoder')}
-                <select value={profile?.video_encoder} on:change={event => chooseCapability('video_encoder', event.currentTarget.value)}>
-                  {#if profile && !videoEncoderNames.includes(profile.video_encoder)}<option value={profile.video_encoder} disabled>{profile.video_encoder} ({t('unavailable')})</option>{/if}
-                  <option value="">{t('noVideo')}</option>
-                  <option value="copy" disabled={mode === 'concatenate'}>{t('streamCopy')}</option>
-                  {#if hwVideoEncoders.length}
-                    <optgroup label={t('hardwareGroup')}>
-                      {#each hwVideoEncoders as encoder}<option value={encoder.name}>{formatEncoderLabel(encoder)}</option>{/each}
-                    </optgroup>
-                  {/if}
-                  {#if swVideoEncoders.length}
-                    <optgroup label={t('softwareGroup')}>
-                      {#each swVideoEncoders as encoder}<option value={encoder.name}>{formatEncoderLabel(encoder)}</option>{/each}
-                    </optgroup>
-                  {/if}
-                </select>
-              </label>
-
-              <label>{t('audioEncoder')}
-                <select value={profile?.audio_encoder} on:change={event => chooseCapability('audio_encoder', event.currentTarget.value)}>
-                  {#if profile && !audioEncoderNames.includes(profile.audio_encoder)}<option value={profile.audio_encoder} disabled>{profile.audio_encoder} ({t('unavailable')})</option>{/if}
-                  <option value="">{t('noAudio')}</option>
-                  <option value="copy" disabled={mode === 'concatenate'}>{t('streamCopy')}</option>
-                  {#if hwAudioEncoders.length}
-                    <optgroup label={t('hardwareGroup')}>
-                      {#each hwAudioEncoders as encoder}<option value={encoder.name}>{formatEncoderLabel(encoder)}</option>{/each}
-                    </optgroup>
-                  {/if}
-                  {#if swAudioEncoders.length}
-                    <optgroup label={t('softwareGroup')}>
-                      {#each swAudioEncoders as encoder}<option value={encoder.name}>{formatEncoderLabel(encoder)}</option>{/each}
-                    </optgroup>
-                  {/if}
-                </select>
-              </label>
-
-              <div class="field">
-                <label for="hardware-decode">{t('hardwareDecode')}</label>
-                <select id="hardware-decode" bind:value={hardwareDecode}>
-                  <option value="auto">{t('decodeAuto')}</option>
-                  <option value="off">{t('decodeOff')}</option>
-                  {#if hardwareDecode.startsWith('backend:') && !decoderBackends.includes(hardwareDecode.slice(8))}
-                    <option value={hardwareDecode} disabled>{hardwareDecode.slice(8)} ({t('unavailable')})</option>
-                  {/if}
-                  {#each decoderBackends as backend}<option value={`backend:${backend}`}>{formatBackendName(backend)}</option>{/each}
-                </select>
-                {#if capabilities}
-                  <p class="hint hw-pill-line">
-                    <span class="pill" class:pill-success={decoderBackends.length > 0} class:pill-muted={decoderBackends.length === 0}>
-                      {decoderBackends.length > 0
-                        ? t('hwDetected', { backends: decoderBackends.map(formatBackendName).join(', ') })
-                        : t('hwNoneDetected')}
-                    </span>
-                  </p>
-                {/if}
-              </div>
-            </div>
-
-            <details class="advanced-section" bind:open={openStreams}>
-              <summary>
-                <span class="summary-label">{t('streams')}</span>
-                {#if activeStreamsCount > 0}<span class="pill pill-accent">{t('activeFilters', { count: activeStreamsCount })}</span>{/if}
-              </summary>
-              <div class="advanced-body">
-                <p class="hint">{t('streamHelp')}</p>
-                {#if mode === 'concatenate' && capabilities && !capabilities.concatSubtitles}
-                  <p class="hint">{t('concatSubtitleHelp')}</p>
-                {/if}
-                <div class="field-grid">
-                  {#if profile?.video_encoder}
-                    <label>{t('videoStream')}
-                      <select bind:value={videoStream}>
-                        <option value={null}>{t('automatic')}</option>
-                        {#each streamList.filter(stream => stream.type === 'video') as stream}<option value={stream.index}>{streamLabel(stream)}</option>{/each}
-                      </select>
-                    </label>
-                  {/if}
-                  {#if profile?.audio_encoder}
-                    <fieldset class="audio-streams">
-                      <legend>{t('audioStreams')}</legend>
-                      {#each streamList.filter(stream => stream.type === 'audio') as stream}
-                        <label class="check-field"><input type="checkbox" bind:group={audioStreams} value={stream.index} /><span>{streamLabel(stream)}</span></label>
-                      {/each}
-                    </fieldset>
-                  {/if}
-                  {#if profile?.video_encoder}
-                    <label>{t('subtitleStream')}
-                      <select bind:value={subtitleStream} on:change={() => { if (subtitleStream === null) subtitleMode = 'none' }}>
-                        <option value={null}>{t('none')}</option>
-                        {#each streamList.filter(stream => stream.type === 'subtitle') as stream}<option value={stream.index}>{streamLabel(stream)}</option>{/each}
-                      </select>
-                    </label>
-                    <label>{t('subtitle')}
-                      <select bind:value={subtitleMode} disabled={subtitleStream === null}>
-                        <option value="none">{t('none')}</option>
-                        <option value="copy" disabled={!subtitleCopyAllowed}>{t('copy')}</option>
-                        <option value="burn" disabled={!subtitleBurnAllowed}>{t('burn')}</option>
-                      </select>
-                    </label>
-                  {/if}
-                </div>
-              </div>
-            </details>
-
-            <details class="advanced-section" bind:open={openFilters}>
-              <summary>
-                <span class="summary-label">{t('filters')}</span>
-                {#if activeFiltersCount > 0}<span class="pill pill-accent">{t('activeFilters', { count: activeFiltersCount })}</span>{/if}
-              </summary>
-              <div class="advanced-body">
-                {#if activeFiltersCount > 0}
-                  <div class="advanced-toolbar">
-                    <button type="button" class="compact-btn" on:click={resetFilters}>{t('resetFilters')}</button>
-                  </div>
-                {/if}
-                <div class="field-grid">
-                  <label>{t('start')} ({t('seconds')})<input type="number" min="0" step="any" bind:value={trimStart} on:wheel={preventWheelNumber} /></label>
-                  <label>{t('end')} ({t('seconds')})<input type="number" min="0" step="any" bind:value={trimEnd} on:wheel={preventWheelNumber} /></label>
-                </div>
-                {#if profile?.video_encoder && !videoCopySelected}
-                  <h3 class="subsection-title">{t('crop')}</h3>
-                  <label class="check-field crop-toggle"><input type="checkbox" bind:checked={cropEnabled} /><span>{t('cropEnabled')}</span></label>
-                  {#if cropEnabled}
-                    <div class="field-grid four-columns">
-                      <label>{t('x')}<input type="number" min="0" step="1" bind:value={crop.x} on:wheel={preventWheelNumber} /></label>
-                      <label>{t('y')}<input type="number" min="0" step="1" bind:value={crop.y} on:wheel={preventWheelNumber} /></label>
-                      <label>{t('width')}<input type="number" min="2" step="2" bind:value={crop.width} on:wheel={preventWheelNumber} /></label>
-                      <label>{t('height')}<input type="number" min="2" step="2" bind:value={crop.height} on:wheel={preventWheelNumber} /></label>
-                    </div>
-                  {/if}
-                  <h3 class="subsection-title">{t('scale')}</h3>
-                  <p class="hint scale-hint">{t('scaleHelp')}</p>
-                  <div class="field-grid">
-                    <label>{t('width')}<input type="number" min="-2" step="2" bind:value={width} on:wheel={preventWheelNumber} /></label>
-                    <label>{t('height')}<input type="number" min="-2" step="2" bind:value={height} on:wheel={preventWheelNumber} /></label>
-                    <label>{t('fps')}<input bind:value={frameRate} placeholder="24000/1001" /></label>
-                    <label class="check-field field-align-end"><input type="checkbox" bind:checked={deinterlace} /><span>{t('deinterlace')}</span></label>
-                  </div>
-                {:else if videoCopySelected}
-                  <p class="hint">{t('copyIncompatibleFilters')}</p>
-                {/if}
-              </div>
-            </details>
-
-            <details class="advanced-section" bind:open={openOptions}>
-              <summary>
-                <span class="summary-label">{t('encoderOptions')}</span>
-                {#if activeOptionsCount > 0}<span class="pill pill-accent">{t('activeFilters', { count: activeOptionsCount })}</span>{/if}
-              </summary>
-              <div class="advanced-body">
-                <p class="hint">{t('encoderOptionsHelp')}</p>
-                <div class="field-grid">
-                  <label>{t('videoOptions')}<textarea class="mono-input" rows="3" bind:value={videoOptionsText} spellcheck="false" disabled={!profile?.video_encoder || videoCopySelected}></textarea></label>
-                  <label>{t('audioOptions')}<textarea class="mono-input" rows="3" bind:value={audioOptionsText} spellcheck="false" disabled={!profile?.audio_encoder || profile?.audio_encoder === 'copy'}></textarea></label>
-                </div>
-              </div>
-            </details>
-
-            <div class="profile-save">
-              <label for="profile-name">{t('profileName')}</label>
-              <div class="inline-controls">
-                <input id="profile-name" bind:value={profileName} />
-                <button type="button" disabled={blocked || savingProfile || !supportedSetup} on:click={saveProfile}>{savingProfile ? t('saving') : t('saveProfile')}</button>
-              </div>
-            </div>
-
-            {#if error && !pathEditor}
-              <p role="alert" class="message message-error error-detail">{error}</p>
-            {/if}
-            {#if notice}
-              <p role="status" class="message message-success">{notice}</p>
-            {/if}
-
-            <p class="hint">{t('outputHelp')}</p>
-            <div class="form-footer">
-              <button type="button" disabled={blocked || profilesLoading || !ready || !supportedSetup || enqueueing} on:click={() => enqueue(false)}>
-                {enqueueing ? t('enqueueing') : t('queueJobs')}
-              </button>
-              <button type="button" class="strong" disabled={blocked || profilesLoading || !ready || !supportedSetup || enqueueing} on:click={() => enqueue(true)}>
-                {enqueueing ? t('enqueueing') : t('addAndStart')}
-              </button>
-            </div>
-          </fieldset>
-        </section>
-      </aside>
-    {/if}
-  </div>
+  {/if}
 </section>
 
 {#if overwritePrompt}

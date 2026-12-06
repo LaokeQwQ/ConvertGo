@@ -1,3 +1,4 @@
+import { normalizeEncoderOptionKey } from './encoder-options'
 import type { MessageKey } from './i18n'
 import type { CropRect, JobSpec, MediaInfo, Profile, SourceFile } from './types'
 
@@ -328,3 +329,157 @@ export function formatTime(seconds: number): string {
 export function progressPercent(outTime: number, totalDuration: number): number {
   return totalDuration > 0 ? Math.max(0, Math.min(100, outTime / totalDuration * 100)) : 0
 }
+
+export function formatContainerLabel(container: string, filePath?: string): string {
+  const tokens = container
+    .split(',')
+    .map(token => token.trim().toLowerCase())
+    .filter(Boolean)
+  if (tokens.length === 0) return ''
+
+  const ext = filePath ? filepathExtension(fileName(filePath)).slice(1).toLowerCase() : ''
+  if (ext) {
+    const matched = tokens.find(token => token === ext || containerExtension(token).toLowerCase() === ext)
+    if (matched) return ext.toUpperCase()
+  }
+
+  const firstClean = tokens.find(token => /^[a-z0-9_-]+$/i.test(token)) ?? tokens[0]
+  return containerExtension(firstClean).toUpperCase()
+}
+
+export function formatCompressionDelta(
+  inputBytes?: number,
+  outputBytes?: number,
+): { input: string; output: string; deltaPercent: number } | null {
+  if (
+    typeof inputBytes !== 'number' ||
+    typeof outputBytes !== 'number' ||
+    !Number.isFinite(inputBytes) ||
+    !Number.isFinite(outputBytes) ||
+    inputBytes <= 0 ||
+    outputBytes <= 0
+  ) {
+    return null
+  }
+  const rounded = Math.round(((outputBytes - inputBytes) / inputBytes) * 100)
+  return {
+    input: formatBytes(inputBytes),
+    output: formatBytes(outputBytes),
+    deltaPercent: rounded === 0 ? 0 : rounded,
+  }
+}
+
+export function formatElapsedMs(ms?: number): string {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) return ''
+  if (ms < 1000) return '<1s'
+  return formatTime(ms / 1000)
+}
+
+export type QualityTier = 'high' | 'balanced' | 'compact'
+
+export interface QualityParamSpec {
+  key: string
+  values: Record<QualityTier, string>
+}
+
+export function qualityParamForEncoder(encoder: string): QualityParamSpec | null {
+  const normalized = encoder.trim().toLowerCase()
+  if (!normalized || normalized === 'copy') return null
+  if (normalized === 'libx264') {
+    return { key: 'crf', values: { high: '18', balanced: '23', compact: '28' } }
+  }
+  if (normalized === 'libx265') {
+    return { key: 'crf', values: { high: '22', balanced: '28', compact: '32' } }
+  }
+  if (normalized === 'libvpx-vp9') {
+    return { key: 'crf', values: { high: '26', balanced: '32', compact: '38' } }
+  }
+  if (normalized.endsWith('_nvenc')) {
+    return { key: 'cq', values: { high: '19', balanced: '24', compact: '30' } }
+  }
+  if (normalized.endsWith('_qsv')) {
+    return { key: 'global_quality', values: { high: '20', balanced: '25', compact: '30' } }
+  }
+  if (normalized === 'h264_vaapi' || normalized === 'hevc_vaapi') {
+    return { key: 'qp', values: { high: '20', balanced: '25', compact: '30' } }
+  }
+  if (normalized.endsWith('_videotoolbox')) {
+    return { key: 'q:v', values: { high: '72', balanced: '60', compact: '48' } }
+  }
+  return null
+}
+
+function findOptionValue(optionsText: string, targetKey: string): string | null {
+  const normalizedTarget = normalizeEncoderOptionKey(targetKey)
+  let found: string | null = null
+  for (const rawLine of optionsText.split(/\r?\n/)) {
+    const trimmed = rawLine.trim()
+    if (!trimmed) continue
+    const separator = trimmed.indexOf('=')
+    if (separator <= 0) continue
+    if (normalizeEncoderOptionKey(trimmed.slice(0, separator)) !== normalizedTarget) continue
+    const value = trimmed.slice(separator + 1).trim()
+    if (found !== null) return null
+    found = value || null
+  }
+  return found
+}
+
+function upsertOptionLine(optionsText: string, targetKey: string, value: string): string {
+  const normalizedTarget = normalizeEncoderOptionKey(targetKey)
+  const trimmedValue = value.trim()
+  const replacement = trimmedValue ? `${targetKey}=${trimmedValue}` : ''
+  const result: string[] = []
+  let replaced = false
+  for (const rawLine of optionsText.split(/\r?\n/)) {
+    const trimmed = rawLine.trim()
+    if (!trimmed) continue
+    const separator = trimmed.indexOf('=')
+    if (separator > 0 && normalizeEncoderOptionKey(trimmed.slice(0, separator)) === normalizedTarget) {
+      if (!replaced && replacement) {
+        result.push(replacement)
+        replaced = true
+      }
+      continue
+    }
+    result.push(trimmed)
+  }
+  if (!replaced && replacement) result.push(replacement)
+  return result.join('\n')
+}
+
+export function detectQualityTier(encoder: string, optionsText: string): QualityTier | null {
+  const param = qualityParamForEncoder(encoder)
+  if (!param) return null
+  const value = findOptionValue(optionsText, param.key)
+  if (value === null) return null
+  if (value === param.values.high) return 'high'
+  if (value === param.values.balanced) return 'balanced'
+  if (value === param.values.compact) return 'compact'
+  return null
+}
+
+export function applyQualityTier(encoder: string, optionsText: string, tier: QualityTier): string {
+  const param = qualityParamForEncoder(encoder)
+  if (!param) return optionsText
+  return upsertOptionLine(optionsText, param.key, param.values[tier])
+}
+
+export function detectAudioBitrate(optionsText: string): string | null {
+  const value = findOptionValue(optionsText, 'b:a')
+  return value ? value.toLowerCase() : null
+}
+
+export function applyAudioBitrate(optionsText: string, bitrate: string): string {
+  return upsertOptionLine(optionsText, 'b:a', bitrate)
+}
+
+export const RESOLUTION_PRESETS = [
+  { id: 'original', width: 0, height: 0 },
+  { id: '2160p', width: -2, height: 2160 },
+  { id: '1080p', width: -2, height: 1080 },
+  { id: '720p', width: -2, height: 720 },
+  { id: '480p', width: -2, height: 480 },
+] as const
+
+export type ResolutionPreset = (typeof RESOLUTION_PRESETS)[number]

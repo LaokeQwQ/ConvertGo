@@ -10,12 +10,15 @@ import {
   GetCurrentVersion,
   GetJobs,
   GetMaxConcurrency,
+  GetQueueStatus,
   GetSettings,
   GetSleepInhibitionStatus,
   ListFonts,
   ListProfiles,
+  PauseQueue,
   ProbeFile,
   RemoveJob,
+  RetryFailedJobs,
   RetryJob,
   RevealInFolder,
   SaveProfile,
@@ -29,7 +32,7 @@ import {
 import { config, model } from '../../wailsjs/go/models'
 import { EventsOn } from '../../wailsjs/runtime/runtime.js'
 import type { Capabilities } from './capabilities'
-import type { Job, JobSpec, JobState, MediaInfo, MediaStream, Profile, Progress, Release, Settings, SleepInhibitionStatus } from './types'
+import type { Job, JobSpec, JobState, MediaInfo, MediaStream, Profile, Progress, QueueStatus, Release, Settings, SleepInhibitionStatus } from './types'
 
 function normalizeStringMap(value: Record<string, string> | null | undefined): Record<string, string> {
   return value && typeof value === 'object' ? { ...value } : {}
@@ -120,14 +123,32 @@ function normalizeJobState(value: unknown): JobState {
   }
 }
 
-export function normalizeJob(raw: Partial<Job> | null | undefined): Job {
+function normalizeOptionalMetric(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined
+}
+
+function normalizeQueueStatus(raw: Partial<QueueStatus> | null | undefined): QueueStatus {
   return {
+    started: Boolean(raw?.started),
+    paused: Boolean(raw?.paused),
+  }
+}
+
+export function normalizeJob(raw: Partial<Job> | null | undefined): Job {
+  const normalized: Job = {
     id: raw?.id ?? '',
     spec: normalizeJobSpec(raw?.spec),
     state: normalizeJobState(raw?.state),
     progress: normalizeProgress(raw?.progress),
     error: raw?.error ?? '',
   }
+  const inputSizeBytes = normalizeOptionalMetric(raw?.inputSizeBytes)
+  const outputSizeBytes = normalizeOptionalMetric(raw?.outputSizeBytes)
+  const elapsedMs = normalizeOptionalMetric(raw?.elapsedMs)
+  if (inputSizeBytes !== undefined) normalized.inputSizeBytes = inputSizeBytes
+  if (outputSizeBytes !== undefined) normalized.outputSizeBytes = outputSizeBytes
+  if (elapsedMs !== undefined) normalized.elapsedMs = elapsedMs
+  return normalized
 }
 
 function normalizeSettings(raw: Partial<Settings> | null | undefined): Settings {
@@ -181,8 +202,20 @@ export const api = {
     if (typeof RetryJob !== 'function') throw new Error('Retry is unavailable')
     return normalizeJob(await RetryJob(id) as Partial<Job>)
   },
+  retryFailedJobs: async (): Promise<number> => {
+    if (typeof RetryFailedJobs !== 'function') return 0
+    const count = await RetryFailedJobs()
+    return Number.isInteger(count) && count > 0 ? count : 0
+  },
   getJobs: async (): Promise<Job[]> => ((await GetJobs()) ?? []).map(item => normalizeJob(item as Partial<Job>)),
+  getQueueStatus: async (): Promise<QueueStatus> =>
+    typeof GetQueueStatus === 'function'
+      ? normalizeQueueStatus(await GetQueueStatus() as Partial<QueueStatus>)
+      : { started: false, paused: false },
   startQueue: async (): Promise<void> => StartQueue(),
+  pauseQueue: async (): Promise<void> => {
+    if (typeof PauseQueue === 'function') await PauseQueue()
+  },
   cancelJob: async (id: string): Promise<void> => CancelJob(id),
   cancelAllJobs: async (): Promise<void> => {
     if (typeof CancelAllJobs === 'function') await CancelAllJobs()
@@ -234,6 +267,15 @@ export function subscribeJobs(onJob: (job: Job) => void, onProgress: (id: string
   return () => {
     offChanged?.()
     offProgress?.()
+  }
+}
+
+export function subscribeQueueStatus(onStatus: (status: QueueStatus) => void): () => void {
+  const offStatus = EventsOn('queue:status', (raw: unknown) => {
+    if (raw && typeof raw === 'object') onStatus(normalizeQueueStatus(raw as Partial<QueueStatus>))
+  })
+  return () => {
+    offStatus?.()
   }
 }
 

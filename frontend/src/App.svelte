@@ -40,6 +40,7 @@
   let nextToastId = 0
   let dragDepth = 0
   let draggingOver = false
+  let scrolled = false
   const toastTimers = new Map<number, ReturnType<typeof setTimeout>>()
 
   const initial = defaults(typeof navigator === 'undefined' ? [] : navigator.languages)
@@ -65,6 +66,12 @@
 
   onMount(() => {
     active = true
+    const onScroll = () => {
+      scrolled = window.scrollY > 4
+    }
+    onScroll()
+    window.addEventListener('scroll', onScroll, { passive: true })
+
     const media = window.matchMedia('(prefers-color-scheme: dark)')
     systemDark = media.matches
     const changed = (event: MediaQueryListEvent) => { systemDark = event.matches }
@@ -130,6 +137,7 @@
 
     return () => {
       active = false
+      window.removeEventListener('scroll', onScroll)
       media.removeEventListener('change', changed)
       motion.removeEventListener('change', motionChanged)
       window.removeEventListener('dragenter', onDragEnter)
@@ -247,13 +255,14 @@
     if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
       window.scrollTo({ top: 0 })
     }
+    scrolled = false
   }
 
   function handleFilesDropped(count: number) {
     dragDepth = 0
     draggingOver = false
     if (screen !== 'queue') {
-      screen = 'queue'
+      switchScreen('queue')
     }
     pushToast('info', t('filesAddedToast', { count }))
   }
@@ -266,31 +275,33 @@
     </div>
   </div>
 
-  <header class="app-bar">
-    <div class="wordmark">ConvertGo<span>{t('localOnly')}</span></div>
-    <nav aria-label="ConvertGo">
-      <button
-        class:current={screen === 'queue'}
-        aria-current={screen === 'queue' ? 'page' : undefined}
-        on:click={() => switchScreen('queue')}
-      >
-        {t('queue')}
-        {#if navJobCount > 0}
-          <span class="nav-badge" class:nav-badge-active={jobsSummary.active > 0} aria-hidden="true">{navJobCount}</span>
-        {/if}
-      </button>
-      <button
-        class:current={screen === 'settings'}
-        aria-current={screen === 'settings' ? 'page' : undefined}
-        title={hasNewerUpdate && automaticRelease ? t('updateAvailable', { version: automaticRelease.version }) : undefined}
-        on:click={() => switchScreen('settings')}
-      >
-        {t('settings')}
-        {#if hasNewerUpdate}
-          <span class="nav-dot" aria-hidden="true"></span>
-        {/if}
-      </button>
-    </nav>
+  <header class="app-bar" class:app-bar-scrolled={scrolled}>
+    <div class="app-bar-inner">
+      <div class="wordmark">ConvertGo<span>{t('localOnly')}</span></div>
+      <nav aria-label="ConvertGo">
+        <button
+          class:current={screen === 'queue'}
+          aria-current={screen === 'queue' ? 'page' : undefined}
+          on:click={() => switchScreen('queue')}
+        >
+          {t('queue')}
+          {#if navJobCount > 0}
+            <span class="nav-badge" class:nav-badge-active={jobsSummary.active > 0} aria-hidden="true">{navJobCount}</span>
+          {/if}
+        </button>
+        <button
+          class:current={screen === 'settings'}
+          aria-current={screen === 'settings' ? 'page' : undefined}
+          title={hasNewerUpdate && automaticRelease ? t('updateAvailable', { version: automaticRelease.version }) : undefined}
+          on:click={() => switchScreen('settings')}
+        >
+          {t('settings')}
+          {#if hasNewerUpdate}
+            <span class="nav-dot" aria-hidden="true"></span>
+          {/if}
+        </button>
+      </nav>
+    </div>
   </header>
 
   <main>

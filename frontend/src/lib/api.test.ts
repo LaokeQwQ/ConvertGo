@@ -12,12 +12,15 @@ const appMocks = vi.hoisted(() => ({
   GetCurrentVersion: vi.fn(),
   GetJobs: vi.fn(),
   GetMaxConcurrency: vi.fn(),
+  GetQueueStatus: vi.fn(),
   GetSettings: vi.fn(),
   GetSleepInhibitionStatus: vi.fn(),
   ListFonts: vi.fn(),
   ListProfiles: vi.fn(),
+  PauseQueue: vi.fn(),
   ProbeFile: vi.fn(),
   RemoveJob: vi.fn(),
+  RetryFailedJobs: vi.fn(),
   RetryJob: vi.fn(),
   RevealInFolder: vi.fn(),
   SaveProfile: vi.fn(),
@@ -42,7 +45,7 @@ vi.mock('../../wailsjs/runtime/runtime.js', () => ({
   EventsOff: runtimeMocks.EventsOff,
 }))
 
-import { api, subscribeFiles, subscribeJobs } from './api'
+import { api, normalizeJob, subscribeFiles, subscribeJobs, subscribeQueueStatus } from './api'
 
 beforeEach(() => {
   vi.resetAllMocks()
@@ -143,5 +146,65 @@ describe('Wails API boundary & subscriptions', () => {
 
     appMocks.GetMaxConcurrency.mockResolvedValueOnce(8)
     await expect(api.getMaxConcurrency()).resolves.toBe(8)
+  })
+
+  it('wires Round 2 queue status, pause, retryFailedJobs, and job metric normalization', async () => {
+    appMocks.GetQueueStatus.mockResolvedValueOnce({ started: true, paused: true })
+    await expect(api.getQueueStatus()).resolves.toEqual({ started: true, paused: true })
+
+    appMocks.GetQueueStatus.mockResolvedValueOnce(null)
+    await expect(api.getQueueStatus()).resolves.toEqual({ started: false, paused: false })
+
+    appMocks.PauseQueue.mockResolvedValueOnce(undefined)
+    await api.pauseQueue()
+    expect(appMocks.PauseQueue).toHaveBeenCalledOnce()
+
+    appMocks.RetryFailedJobs.mockResolvedValueOnce(2)
+    await expect(api.retryFailedJobs()).resolves.toBe(2)
+
+    appMocks.RetryFailedJobs.mockResolvedValueOnce(0)
+    await expect(api.retryFailedJobs()).resolves.toBe(0)
+
+    const withMetrics = normalizeJob({
+      id: 'job-42',
+      state: 'completed',
+      inputSizeBytes: 10_000_000,
+      outputSizeBytes: 2_900_000,
+      elapsedMs: 14_500,
+    })
+    expect(withMetrics.inputSizeBytes).toBe(10_000_000)
+    expect(withMetrics.outputSizeBytes).toBe(2_900_000)
+    expect(withMetrics.elapsedMs).toBe(14_500)
+
+    const invalidMetrics = normalizeJob({
+      id: 'job-43',
+      state: 'queued',
+      inputSizeBytes: 0,
+      outputSizeBytes: -5,
+      elapsedMs: Number.NaN,
+    })
+    expect(invalidMetrics.inputSizeBytes).toBeUndefined()
+    expect(invalidMetrics.outputSizeBytes).toBeUndefined()
+    expect(invalidMetrics.elapsedMs).toBeUndefined()
+  })
+
+  it('subscribes to queue:status events with per-listener unsubscribe closure', () => {
+    const onStatus = vi.fn()
+    const stop = subscribeQueueStatus(onStatus)
+
+    expect(runtimeMocks.EventsOn).toHaveBeenCalledWith('queue:status', expect.any(Function))
+    const listener = runtimeMocks.listeners.get('queue:status')![0]
+    listener({ started: true, paused: false })
+    expect(onStatus).toHaveBeenLastCalledWith({ started: true, paused: false })
+
+    listener({ started: true, paused: true })
+    expect(onStatus).toHaveBeenLastCalledWith({ started: true, paused: true })
+
+    listener(null)
+    expect(onStatus).toHaveBeenCalledTimes(2)
+
+    stop()
+    expect(runtimeMocks.EventsOff).not.toHaveBeenCalled()
+    expect(runtimeMocks.unsubs.get('queue:status')).toHaveBeenCalledOnce()
   })
 })

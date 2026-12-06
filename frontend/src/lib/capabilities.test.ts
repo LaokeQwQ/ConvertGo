@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { concatSubtitleModesAllowed, encoderFamily, formatEncoderLabel, hardwareBackends, subtitleSupported, supportedProfile } from './capabilities'
+import { concatSubtitleModesAllowed, encoderFamily, findCounterpartEncoder, formatEncoderLabel, hardwareBackends, subtitleSupported, supportedProfile } from './capabilities'
 import { capabilities, media, profile, source } from '../test/fixtures'
 
 describe('runtime feature gating', () => {
@@ -39,5 +39,46 @@ describe('runtime feature gating', () => {
     expect(encoderFamily('')).toBe('none')
     expect(formatEncoderLabel({ name: 'h264_nvenc', codec: 'h264', hardware: true, backend: 'nvenc' })).toBe('H.264 · NVENC (h264_nvenc)')
     expect(formatEncoderLabel({ name: 'libx264', codec: 'h264', hardware: false, backend: '' })).toBe('H.264 · libx264')
+  })
+
+  it('finds best hardware/software counterpart encoder for both canonical and Go-classified codecs', () => {
+    const multiCaps = {
+      ...capabilities,
+      videoEncoders: [
+        { name: 'libopenh264', codec: 'libopenh264', hardware: false, backend: '' },
+        { name: 'libx264', codec: 'libx264', hardware: false, backend: '' },
+        { name: 'h264_vaapi', codec: 'h264', hardware: true, backend: 'vaapi' },
+        { name: 'h264_nvenc', codec: 'h264', hardware: true, backend: 'nvenc' },
+        { name: 'h264_qsv', codec: 'h264', hardware: true, backend: 'qsv' },
+        { name: 'libx265', codec: 'libx265', hardware: false, backend: '' },
+        { name: 'hevc_videotoolbox', codec: 'hevc', hardware: true, backend: 'videotoolbox' },
+        { name: 'libvpx-vp9', codec: 'libvpx-vp9', hardware: false, backend: '' },
+        { name: 'vp9_qsv', codec: 'vp9', hardware: true, backend: 'qsv' },
+        { name: 'libaom-av1', codec: 'libaom-av1', hardware: false, backend: '' },
+        { name: 'libsvtav1', codec: 'libsvtav1', hardware: false, backend: '' },
+        { name: 'av1_amf', codec: 'av1', hardware: true, backend: 'amf' },
+      ],
+    }
+
+    // Software -> best hardware by backend priority (nvenc > videotoolbox > qsv > vaapi > amf)
+    expect(findCounterpartEncoder('libx264', multiCaps)?.name).toBe('h264_nvenc')
+    expect(findCounterpartEncoder('libx265', multiCaps)?.name).toBe('hevc_videotoolbox')
+    expect(findCounterpartEncoder('libvpx-vp9', multiCaps)?.name).toBe('vp9_qsv')
+    expect(findCounterpartEncoder('libsvtav1', multiCaps)?.name).toBe('av1_amf')
+
+    // Hardware -> best software encoder
+    expect(findCounterpartEncoder('h264_nvenc', multiCaps)?.name).toBe('libx264')
+    expect(findCounterpartEncoder('h264_vaapi', multiCaps)?.name).toBe('libx264')
+    expect(findCounterpartEncoder('hevc_videotoolbox', multiCaps)?.name).toBe('libx265')
+    expect(findCounterpartEncoder('av1_amf', multiCaps)?.name).toBe('libsvtav1')
+
+    // Missing hardware encoder still resolves its software counterpart
+    expect(findCounterpartEncoder('h264_nvenc', capabilities)?.name).toBe('libx264')
+
+    // Edge cases: no counterpart, copy, blank, null capabilities
+    expect(findCounterpartEncoder('libx264', capabilities)).toBeNull()
+    expect(findCounterpartEncoder('copy', multiCaps)).toBeNull()
+    expect(findCounterpartEncoder('', multiCaps)).toBeNull()
+    expect(findCounterpartEncoder('libx264', null)).toBeNull()
   })
 })

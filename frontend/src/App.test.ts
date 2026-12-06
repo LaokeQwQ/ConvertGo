@@ -12,6 +12,9 @@ const backend = vi.hoisted(() => ({
   checkForUpdate: vi.fn(),
   saveSettings: vi.fn(),
   getJobs: vi.fn(),
+  getQueueStatus: vi.fn(),
+  pauseQueue: vi.fn(),
+  retryFailedJobs: vi.fn(),
   listProfiles: vi.fn(),
   getCapabilities: vi.fn(),
   probeFile: vi.fn(),
@@ -23,6 +26,7 @@ vi.mock('./lib/api', () => ({
   api: backend,
   errorText: (cause: unknown) => cause instanceof Error ? cause.message : String(cause),
   subscribeJobs: () => vi.fn(),
+  subscribeQueueStatus: () => vi.fn(),
   subscribeFiles: (cb: (paths: string[]) => void) => {
     backend.onFiles = cb
     return vi.fn()
@@ -37,6 +41,9 @@ beforeEach(() => {
   backend.listFonts.mockResolvedValue([])
   backend.getCurrentVersion.mockResolvedValue('1.0.0')
   backend.getJobs.mockResolvedValue([])
+  backend.getQueueStatus.mockResolvedValue({ started: false, paused: false })
+  backend.pauseQueue.mockResolvedValue(undefined)
+  backend.retryFailedJobs.mockResolvedValue(0)
   backend.listProfiles.mockResolvedValue([profile])
   backend.getCapabilities.mockResolvedValue(capabilities)
   backend.saveSettings.mockResolvedValue(undefined)
@@ -183,5 +190,43 @@ describe('application preference lifecycle', () => {
     deferred.resolve()
     await waitFor(() => expect(document.documentElement.dataset.theme).toBe('dark'))
     await waitFor(() => expect(backend.listProfiles.mock.calls.length).toBeGreaterThan(profileCallsBefore))
+  })
+
+  it('tracks window scroll passively for app-bar elevation and cleans up on unmount', async () => {
+    const addSpy = vi.spyOn(window, 'addEventListener')
+    const removeSpy = vi.spyOn(window, 'removeEventListener')
+    Object.defineProperty(window, 'scrollY', { configurable: true, writable: true, value: 0 })
+
+    try {
+      const { container, unmount } = render(App)
+      await screen.findByText('No files in the queue')
+
+      const header = container.querySelector('header.app-bar')!
+      const inner = header.querySelector('.app-bar-inner')!
+      expect(inner.querySelector('.wordmark')).toBeTruthy()
+      expect(inner.querySelector('nav')).toBeTruthy()
+      expect(header.classList.contains('app-bar-scrolled')).toBe(false)
+
+      const scrollRegistration = addSpy.mock.calls.find(call => call[0] === 'scroll')
+      expect(scrollRegistration?.[2]).toEqual({ passive: true })
+      const scrollHandler = scrollRegistration?.[1]
+
+      Object.defineProperty(window, 'scrollY', { configurable: true, writable: true, value: 24 })
+      window.dispatchEvent(new Event('scroll'))
+      await waitFor(() => expect(header.classList.contains('app-bar-scrolled')).toBe(true))
+
+      // Switching tabs resets scroll state cleanly
+      await fireEvent.click(screen.getByRole('button', { name: 'Settings' }))
+      await waitFor(() => expect(header.classList.contains('app-bar-scrolled')).toBe(false))
+
+      Object.defineProperty(window, 'scrollY', { configurable: true, writable: true, value: 4 })
+      window.dispatchEvent(new Event('scroll'))
+      await waitFor(() => expect(header.classList.contains('app-bar-scrolled')).toBe(false))
+
+      unmount()
+      expect(removeSpy).toHaveBeenCalledWith('scroll', scrollHandler)
+    } finally {
+      Object.defineProperty(window, 'scrollY', { configurable: true, writable: true, value: 0 })
+    }
   })
 })
