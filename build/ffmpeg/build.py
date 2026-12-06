@@ -76,16 +76,48 @@ def download(info, directory, attempts=4):
     return destination
 
 
+def safe_extract_tar(source, directory):
+    if hasattr(tarfile, "data_filter"):
+        source.extractall(directory, filter="data")
+        return
+    base = directory.resolve()
+    members = source.getmembers()
+    for member in members:
+        if member.isdev():
+            raise RuntimeError("refusing to extract device entry from archive: " + member.name)
+        target = (base / member.name).resolve()
+        try:
+            target.relative_to(base)
+        except ValueError as exc:
+            raise RuntimeError("archive member escapes extraction directory: " + member.name) from exc
+        if member.issym() or member.islnk():
+            link_base = base if member.islnk() else target.parent
+            link_target = (link_base / member.linkname).resolve()
+            try:
+                link_target.relative_to(base)
+            except ValueError as exc:
+                raise RuntimeError("archive link escapes extraction directory: " + member.name) from exc
+    source.extractall(directory, members=members)
+
+
 def extract(archive, directory):
     if directory.exists():
         shutil.rmtree(directory)
     directory.mkdir(parents=True)
     with tarfile.open(archive) as source:
-        source.extractall(directory, filter="data")
+        safe_extract_tar(source, directory)
     entries = list(directory.iterdir())
     if len(entries) != 1 or not entries[0].is_dir():
         raise RuntimeError("source archive must contain one root directory: " + str(archive))
     return entries[0]
+
+
+def resolve_tool(name, env=None):
+    path_env = (env or os.environ).get("PATH")
+    resolved = shutil.which(name, path=path_env)
+    if not resolved:
+        raise RuntimeError(f"required build tool not found on PATH: {name}")
+    return os.path.abspath(resolved)
 
 
 def toolchain(cache):
@@ -117,11 +149,6 @@ class Builder:
         self.archives = {}
         self.license_sources = {}
         self.cross = self.os == "windows"
-        self.cc = self.env.get("CC", "cc")
-        self.cxx = self.env.get("CXX", "c++")
-        self.ar = self.env.get("AR", "ar")
-        self.ranlib = self.env.get("RANLIB", "ranlib")
-        self.strip = self.env.get("STRIP", "strip")
         self.llvm = None
         if self.cross:
             if platform.system() != "Linux" or platform.machine() != "x86_64":
@@ -143,6 +170,12 @@ class Builder:
                 # Linux i386 userlands without linux32 still report the x86_64 kernel architecture.
                 if not (self.os == "linux" and self.goarch == "386" and platform.architecture()[0] == "32bit"):
                     raise RuntimeError("use a native target userland for " + target)
+            # CMake 3.31+/4.x resolves non-absolute CMAKE_AR/CMAKE_RANLIB relative to cwd.
+            self.cc = resolve_tool(self.env.get("CC", "cc"), self.env)
+            self.cxx = resolve_tool(self.env.get("CXX", "c++"), self.env)
+            self.ar = resolve_tool(self.env.get("AR", "ar"), self.env)
+            self.ranlib = resolve_tool(self.env.get("RANLIB", "ranlib"), self.env)
+            self.strip = resolve_tool(self.env.get("STRIP", "strip"), self.env)
         compile_flags = "-O2" if self.cross else "-O2 -fPIC"
         self.env.update({"CC": self.cc, "CXX": self.cxx, "AR": self.ar, "RANLIB": self.ranlib,
                          "CFLAGS": compile_flags, "CXXFLAGS": compile_flags,
@@ -224,7 +257,23 @@ class Builder:
         self.cmake("zlib", ["-DZLIB_BUILD_EXAMPLES=OFF"])
         self.cmake("expat", ["-DEXPAT_BUILD_TOOLS=OFF", "-DEXPAT_BUILD_EXAMPLES=OFF", "-DEXPAT_BUILD_TESTS=OFF", "-DEXPAT_SHARED_LIBS=OFF"])
         self.cmake("freetype", ["-DFT_DISABLE_HARFBUZZ=ON", "-DFT_DISABLE_BZIP2=ON", "-DFT_DISABLE_PNG=ON", "-DFT_DISABLE_BROTLI=ON"])
-        self.cmake("harfbuzz", ["-DHB_BUILD_UTILS=OFF", "-DHB_BUILD_SUBSET=OFF", "-DHB_HAVE_FREETYPE=OFF", "-DHB_HAVE_GLIB=OFF", "-DHB_HAVE_ICU=OFF"])
+        self.meson("harfbuzz", [
+            "-Dfreetype=enabled",
+            "-Dglib=disabled",
+            "-Dgobject=disabled",
+            "-Dcairo=disabled",
+            "-Dchafa=disabled",
+            "-Dicu=disabled",
+            "-Dgraphite=disabled",
+            "-Dgraphite2=disabled",
+            "-Dtests=disabled",
+            "-Ddocs=disabled",
+            "-Dutilities=disabled",
+            "-Dintrospection=disabled",
+            "-Dbenchmark=disabled",
+        ])
+        if not (self.prefix / "include/harfbuzz/hb-ft.h").is_file():
+            raise RuntimeError("HarfBuzz build did not install hb-ft.h required by FFmpeg drawtext")
         self.meson("fribidi", ["-Ddocs=false", "-Dbin=false", "-Dtests=false"])
         if self.os == "linux":
             self.autotools("fontconfig", ["--disable-docs", "--disable-nls", "--disable-libxml2", "--enable-iconv=no", "--with-expat=" + str(self.prefix), "--with-default-fonts=/usr/share/fonts", "--with-add-fonts=/usr/local/share/fonts", "--with-cache-dir=/var/cache/fontconfig", "--sysconfdir=/etc", "--localstatedir=/var", "--with-baseconfigdir=/etc/fonts"])
@@ -256,7 +305,7 @@ class Builder:
             "-DENABLE_SVT_HEVC=OFF",
         ]
         if enable_x265_asm and self.goarch == "amd64":
-            x265_flags.append("-DCMAKE_ASM_NASM_COMPILER=nasm")
+            x265_flags.append("-DCMAKE_ASM_NASM_COMPILER=" + resolve_tool("nasm", self.env))
         self.cmake("x265", x265_flags, "source")
         source = self.source("vpx")
         vpx_flags = [
@@ -277,8 +326,16 @@ class Builder:
         self.run([source / "configure"] + vpx_flags, source, env=vpx_env)
         self.run(["make", "-j" + self.jobs], source, env=vpx_env)
         self.run(["make", "install"], source, env=vpx_env)
-        self.autotools("opus", ["--disable-extra-programs", "--disable-doc"])
-        self.autotools("lame", ["--disable-frontend", "--disable-decoder", "--disable-gtktest"])
+        opus_flags = ["--disable-extra-programs", "--disable-doc"]
+        if self.goarch == "arm64":
+            # AArch64 always has NEON; disabling RTCD avoids missing platform CPU-probe errors on Windows/macOS arm64.
+            opus_flags.append("--disable-rtcd")
+        self.autotools("opus", opus_flags)
+        lame_flags = ["--disable-frontend", "--disable-decoder", "--disable-gtktest"]
+        if self.goarch == "386":
+            # Avoid 32-bit Clang SSE-intrinsic inline failure when compiling without -msse.
+            lame_flags.append("ac_cv_header_xmmintrin_h=no")
+        self.autotools("lame", lame_flags)
         if "nvenc" in self.config["hardware"]:
             source = self.source("nvcodec")
             self.run(["make", "install", "PREFIX=" + str(self.prefix)], source)
