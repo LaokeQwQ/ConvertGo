@@ -168,19 +168,35 @@ def stage(target, version):
     if goos == "darwin":
         app = output / "ConvertGo.app"
         shutil.copytree(ROOT / "build/bin/ConvertGo.app", app, symlinks=True)
-        destination = app / "Contents/MacOS/resources/ffmpeg" / target
+        bin_destination = app / "Contents/MacOS/resources/ffmpeg" / target
+        meta_destination = app / "Contents/Resources/ffmpeg" / target
+        bin_destination.mkdir(parents=True, exist_ok=True)
+        meta_destination.parent.mkdir(parents=True, exist_ok=True)
+        def ignore_sidecar_bins(src, names):
+            if Path(src) == bundle:
+                return [name for name in names if name in ("ffmpeg", "ffprobe")]
+            return []
+        shutil.copytree(bundle, meta_destination, ignore=ignore_sidecar_bins)
+        # Non-code compliance files under Contents/Resources must never carry executable bits.
+        for path in meta_destination.rglob("*"):
+            if path.is_file() and not path.is_symlink():
+                path.chmod(0o644)
+        for name in ("ffmpeg", "ffprobe"):
+            shutil.copy2(bundle / name, bin_destination / name)
+            (bin_destination / name).chmod(0o755)
+        (app / "Contents/MacOS/ConvertGo").chmod(0o755)
     else:
         filename = "ConvertGo.exe" if goos == "windows" else "ConvertGo"
         shutil.copy2(ROOT / "build/bin" / filename, output / filename)
         destination = output / "resources/ffmpeg" / target
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(bundle, destination)
-    # Artifact transport may discard POSIX mode bits; restore the actual executables.
-    for name in ("ffmpeg", "ffprobe"):
-        binary = destination / (name + (".exe" if goos == "windows" else ""))
-        binary.chmod(0o755)
-    if goos != "windows":
-        (output / "ConvertGo.app/Contents/MacOS/ConvertGo" if goos == "darwin" else output / "ConvertGo").chmod(0o755)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(bundle, destination)
+        # Artifact transport may discard POSIX mode bits; restore the actual executables.
+        for name in ("ffmpeg", "ffprobe"):
+            binary = destination / (name + (".exe" if goos == "windows" else ""))
+            binary.chmod(0o755)
+        if goos != "windows":
+            (output / "ConvertGo").chmod(0o755)
     (output / "RUNTIME-REQUIREMENTS.txt").write_text(RUNTIME)
     (output / "RELEASE-VERSION.txt").write_text(version + "\n" + target + "\n")
     shutil.copy2(HERE / "THIRD_PARTY_NOTICES.txt", output / "FFMPEG-NOTICES.txt")
@@ -363,12 +379,14 @@ def package(target, version, reuse_stage=False):
     prefix = "ConvertGo-" + version + "-" + target
     if goos == "darwin":
         app = output / "ConvertGo.app"
-        sidecars = app / "Contents/MacOS/resources/ffmpeg" / target
+        sidecars_bin = app / "Contents/MacOS/resources/ffmpeg" / target
+        sidecars_meta = app / "Contents/Resources/ffmpeg" / target
         for name in ("ffmpeg", "ffprobe"):
-            run(["codesign", "--force", "--sign", "-", sidecars / name])
+            run(["codesign", "--force", "--sign", "-", sidecars_bin / name])
         # Signing mutates executable bytes; regenerate their shipped hashes afterwards.
-        refresh_bundle_hashes(sidecars)
+        refresh_bundle_hashes(sidecars_bin, sidecars_meta)
         run(["codesign", "--force", "--sign", "-", app])
+        run(["codesign", "--verify", "--deep", "--strict", app])
         applications_link = output / "Applications"
         if applications_link.is_symlink():
             applications_link.unlink()
@@ -388,15 +406,16 @@ def package(target, version, reuse_stage=False):
     (assets / (target + ".asset.json")).write_text(json.dumps({"os": goos, "arch": goarch, "filename": filename, "sha256": digest(asset), "size": asset.stat().st_size}, separators=(",", ":")) + "\n")
 
 
-def refresh_bundle_hashes(bundle):
-    path = bundle / "build-info.json"
+def refresh_bundle_hashes(binaries_dir, metadata_dir=None):
+    metadata_dir = metadata_dir or binaries_dir
+    path = metadata_dir / "build-info.json"
     info = json.loads(path.read_text())
     for filename in info["binaries"]:
-        binary = bundle / filename
+        binary = binaries_dir / filename
         info["binaries"][filename] = {"sha256": digest(binary), "size": binary.stat().st_size}
     info["postprocessing"] = "macOS ad-hoc codesign before hashing; app bundle signed after sidecars"
     path.write_text(json.dumps(info, ensure_ascii=False, indent=2) + "\n")
-    (bundle / "SHA256SUMS").write_text("".join(value["sha256"] + "  " + filename + "\n" for filename, value in info["binaries"].items()))
+    (metadata_dir / "SHA256SUMS").write_text("".join(value["sha256"] + "  " + filename + "\n" for filename, value in info["binaries"].items()))
 
 
 def main():

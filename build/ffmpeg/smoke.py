@@ -71,7 +71,8 @@ def main():
     suffix = ".exe" if goos == "windows" else ""
     ffmpeg = root / "resources/ffmpeg" / args.target / ("ffmpeg" + suffix)
     ffprobe = ffmpeg.with_name("ffprobe" + suffix)
-    info = json.loads(ffmpeg.with_name("build-info.json").read_text())
+    metadata_dir = (stage / "ConvertGo.app/Contents/Resources/ffmpeg" / args.target) if goos == "darwin" else ffmpeg.parent
+    info = json.loads((metadata_dir / "build-info.json").read_text())
     if info["target"] != args.target:
         raise RuntimeError("FFmpeg target metadata mismatch")
     for filename, expected in info["binaries"].items():
@@ -81,7 +82,11 @@ def main():
             raise RuntimeError("FFmpeg sidecar hash mismatch: " + filename)
 
     def capture(command):
-        return subprocess.check_output([str(arg) for arg in command], stderr=subprocess.STDOUT, text=True, timeout=90)
+        try:
+            return subprocess.check_output([str(arg) for arg in command], stderr=subprocess.STDOUT, text=True, timeout=90)
+        except subprocess.CalledProcessError as exc:
+            detail = (exc.output or "").strip()
+            raise RuntimeError(f"command {command} exited with status {exc.returncode}: {detail}") from exc
 
     encoders = capture([ffmpeg, "-hide_banner", "-encoders"])
     for encoder in ("libx264", "libx265", "libvpx-vp9", "libopus", "libmp3lame"):
