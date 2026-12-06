@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shlex
 import shutil
 import subprocess
@@ -206,8 +207,33 @@ class Builder:
         self.license_sources[name] = source
         return source
 
+    def patch_x265_cmake(self, source):
+        cmake_lists = source / "CMakeLists.txt"
+        text = cmake_lists.read_text(encoding="utf-8")
+        # CMake 4.x removed OLD behavior for CMP0025 and CMP0054; recognize AppleClang explicitly.
+        updated = text
+        for policy in ("CMP0025", "CMP0054"):
+            updated, count = re.subn(
+                rf"if\(POLICY {policy}\)\r?\n[ \t]*cmake_policy\(SET {policy} OLD\)[^\r\n]*\r?\nendif\(\)\r?\n?",
+                "",
+                updated,
+            )
+            if count != 1:
+                raise RuntimeError(f"expected x265 CMake policy {policy} block was not found")
+        clang_check = 'if(${CMAKE_CXX_COMPILER_ID} STREQUAL "Clang")'
+        if clang_check not in updated:
+            raise RuntimeError("expected x265 Clang compiler check was not found")
+        updated = updated.replace(
+            clang_check,
+            'if(${CMAKE_CXX_COMPILER_ID} STREQUAL "Clang" OR ${CMAKE_CXX_COMPILER_ID} STREQUAL "AppleClang")',
+            1,
+        )
+        cmake_lists.write_text(updated, encoding="utf-8")
+
     def cmake(self, name, options, subdir=""):
         source = self.source(name) / subdir
+        if name == "x265":
+            self.patch_x265_cmake(source)
         build = self.work / (name + "-build")
         command = ["cmake", "-S", source, "-B", build, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
                    "-DCMAKE_INSTALL_PREFIX=" + str(self.prefix), "-DCMAKE_INSTALL_LIBDIR=lib", "-DBUILD_SHARED_LIBS=OFF",
@@ -226,20 +252,20 @@ class Builder:
                 if (path.is_file() or path.is_symlink()) and (".so" in path.name or path.name.endswith((".dylib", ".dll", ".dll.a"))):
                     path.unlink()
 
-    def autotools(self, name, options):
+    def autotools(self, name, options, env=None):
         source = self.source(name)
         command = [source / "configure", "--prefix=" + str(self.prefix), "--libdir=" + str(self.prefix / "lib"), "--disable-shared", "--enable-static"]
         if self.cross or self.target == "linux-386":
             command += ["--host=" + self.config["host"]]
-        self.run(command + options, source)
-        self.run(["make", "-j" + self.jobs], source)
+        self.run(command + options, source, env=env)
+        self.run(["make", "-j" + self.jobs], source, env=env)
         if name == "fontconfig":
             destination = self.work / "fontconfig-install"
-            self.run(["make", "install", "DESTDIR=" + str(destination)], source)
+            self.run(["make", "install", "DESTDIR=" + str(destination)], source, env=env)
             installed_prefix = destination / self.prefix.relative_to(self.prefix.anchor)
             shutil.copytree(installed_prefix, self.prefix, dirs_exist_ok=True)
         else:
-            self.run(["make", "install"], source)
+            self.run(["make", "install"], source, env=env)
 
     def meson(self, name, options):
         source = self.source(name)
@@ -332,10 +358,12 @@ class Builder:
             opus_flags.append("--disable-rtcd")
         self.autotools("opus", opus_flags)
         lame_flags = ["--disable-frontend", "--disable-decoder", "--disable-gtktest"]
-        if self.goarch == "386":
-            # Avoid 32-bit Clang SSE-intrinsic inline failure when compiling without -msse.
-            lame_flags.append("ac_cv_header_xmmintrin_h=no")
-        self.autotools("lame", lame_flags)
+        lame_env = None
+        if self.cross and self.goarch == "386":
+            # LAME 3.100 probes SSE intrinsics before prepending -march=i686 -mtune=native for Clang on i686;
+            # append -march=pentium4 -mtune=generic so CFLAGS matches LLVM-MinGW's SSE2 baseline and stays portable.
+            lame_env = dict(self.env, CFLAGS=self.env["CFLAGS"] + " -march=pentium4 -mtune=generic")
+        self.autotools("lame", lame_flags, env=lame_env)
         if "nvenc" in self.config["hardware"]:
             source = self.source("nvcodec")
             self.run(["make", "install", "PREFIX=" + str(self.prefix)], source)
