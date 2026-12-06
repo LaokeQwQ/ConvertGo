@@ -1,0 +1,20 @@
+{
+  "$schema": "https://wails.io/schemas/config.v2.json",
+  "name": "ConvertGo",
+  "outputfilename": "ConvertGo",
+  "frontend:install": "npm install",
+  "frontend:build": "npm run build",
+  "frontend:dev:watcher": "npm run dev",
+  "frontend:dev:serverUrl": "auto",
+  "author": {
+    "name": "LaokeQwQ",
+    "email": "78360142+LaokeQwQ@users.noreply.github.com"
+  },
+  "info": {
+    "companyName": "LaokeQwQ",
+    "productName": "ConvertGo",
+    "productVersion": "0.1.0",
+    "copyright": "Copyright (c) LaokeQwQ",
+    "comments": "Local desktop media transcoder powered by Go, Wails, and FFmpeg"
+  }
+}
