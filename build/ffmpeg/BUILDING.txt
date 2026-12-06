@@ -90,10 +90,12 @@ optimizations are enabled for x264, libvpx (using explicit target tuples),
 libopus intrinsics, FFmpeg x86asm (except linux-386 PIC), x265 (on amd64 and
 native arm64), and libass (on x86/x86_64; disabled on arm64 for 0.17.3).
 
-The recipe never enables nonfree. Network protocols, device inputs, ffplay
-and dependency autodetection are disabled. Required libraries are selected
-explicitly and linked from the isolated static prefix. FFmpeg's built-in
-AAC/FLAC encoders and ordinary file demuxers/muxers remain available.
+The recipe never enables nonfree. Network protocols, hardware capture/output
+devices, ffplay and dependency autodetection are disabled (only the synthetic
+lavfi filtergraph input used for local encoder probing/testing is enabled).
+Required libraries are selected explicitly and linked from the isolated static
+prefix. FFmpeg's built-in AAC/FLAC encoders and ordinary file demuxers/muxers
+remain available.
 
 macOS enables VideoToolbox and AudioToolbox. Linux amd64 and Windows amd64
 enable NVENC using the source-pinned redistributable nv-codec-headers only;
@@ -110,7 +112,10 @@ release.py builds the project-pinned Wails version and takes --version and
 flags, stamps productVersion in wails.json for platform metadata during the
 build, and packages the exact matching sidecar directory. Linux archives
 and Windows installations place resources/ next to the application;
-macOS places resources/ beside the executable inside Contents/MacOS.
+macOS places the signed ffmpeg/ffprobe executables inside
+Contents/MacOS/resources/ffmpeg/<target> and the corresponding sources,
+notices, hashes and build recipe inside Contents/Resources/ffmpeg/<target>
+to satisfy macOS bundle code-signing rules.
 All platform assets contain the full corresponding FFmpeg/library source
 archives, notices, hashes, rebuild instructions and runtime prerequisites.
 

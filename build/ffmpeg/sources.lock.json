@@ -5,7 +5,7 @@
   "vpx": {"version":"1.15.0","url":"https://github.com/webmproject/libvpx/archive/refs/tags/v1.15.0.tar.gz","sha256":"e935eded7d81631a538bfae703fd1e293aad1c7fd3407ba00440c95105d2011e","license":"BSD-3-Clause"},
   "opus": {"version":"1.5.2","url":"https://downloads.xiph.org/releases/opus/opus-1.5.2.tar.gz","sha256":"65c1d2f78b9f2fb20082c38cbe47c951ad5839345876e46941612ee87f9a7ce1","license":"BSD-3-Clause"},
   "lame": {"version":"3.100","url":"https://downloads.sourceforge.net/project/lame/lame/3.100/lame-3.100.tar.gz","sha256":"ddfe36cab873794038ae2c1210557ad34857a4b6bdc515785d1da9e175b1da1e","license":"LGPL-2.0-or-later"},
-  "zlib": {"version":"1.3.1","url":"https://zlib.net/fossils/zlib-1.3.1.tar.gz","sha256":"9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23","license":"Zlib"},
+  "zlib": {"version":"1.3.1","url":"https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz","sha256":"9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23","license":"Zlib"},
   "expat": {"version":"2.7.1","url":"https://github.com/libexpat/libexpat/releases/download/R_2_7_1/expat-2.7.1.tar.xz","sha256":"354552544b8f99012e5062f7d570ec77f14b412a3ff5c7d8d0dae62c0d217c30","license":"MIT"},
   "freetype": {"version":"2.13.3","url":"https://download.savannah.gnu.org/releases/freetype/freetype-2.13.3.tar.xz","sha256":"0550350666d427c74daeb85d5ac7bb353acba5f76956395995311a9c6f063289","license":"GPL-2.0-or-later"},
   "fribidi": {"version":"1.0.16","url":"https://github.com/fribidi/fribidi/releases/download/v1.0.16/fribidi-1.0.16.tar.xz","sha256":"1b1cde5b235d40479e91be2f0e88a309e3214c8ab470ec8a2744d82a5a9ea05c","license":"LGPL-2.1-or-later"},
