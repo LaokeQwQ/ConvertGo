@@ -5,7 +5,7 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update
 apt-get install -y --no-install-recommends ca-certificates curl git build-essential \
   python3 python3-venv cmake ninja-build meson pkg-config nasm yasm autoconf \
-  automake libtool libgtk-3-dev libwebkit2gtk-4.1-dev xvfb xauth dbus-x11 \
+  automake libtool gperf libgtk-3-dev libwebkit2gtk-4.1-dev xvfb xauth dbus-x11 \
   fontconfig fonts-dejavu-core
 
 # Use the same exact Go release as go.mod/setup-go, verified against go.dev metadata.
