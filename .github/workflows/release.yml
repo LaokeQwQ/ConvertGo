@@ -20,13 +20,14 @@ concurrency:
 jobs:
   prepare:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     outputs:
       version: ${{ steps.version.outputs.version }}
       commit: ${{ steps.version.outputs.commit }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.tag || github.ref_name }}
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
           fetch-depth: 0
           persist-credentials: false
       - name: Require a version tag reachable from protected master
@@ -46,6 +47,7 @@ jobs:
   frontend:
     needs: prepare
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -53,7 +55,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: '22'
+          node-version: '24'
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - name: Build shared frontend assets
@@ -110,10 +112,11 @@ jobs:
         with:
           name: release-frontend
           path: frontend/dist
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
+          cache-dependency-path: go.sum
       - name: Install Linux build and GUI smoke dependencies
         if: runner.os == 'Linux' && matrix.kind != 'linux386'
         shell: bash
@@ -124,6 +127,8 @@ jobs:
             fontconfig fonts-dejavu-core nsis
       - name: Install macOS build dependencies
         if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
         run: brew install cmake ninja meson pkg-config nasm autoconf automake libtool
       - name: Install the project-pinned Wails CLI
         if: matrix.kind != 'linux386'
@@ -135,7 +140,6 @@ jobs:
         run: |
           python3 build/ffmpeg/build.py --target "$TARGET"
           python3 build/ffmpeg/release.py app --target "$TARGET" --version "$VERSION" --repository "$GITHUB_REPOSITORY"
-          python3 build/ffmpeg/release.py stage --target "$TARGET" --version "$VERSION"
       - name: Package disk image, installer, or archive
         if: matrix.kind != 'linux386'
         shell: bash
@@ -159,7 +163,7 @@ jobs:
             -e VERSION -e GITHUB_REPOSITORY -e GO_VERSION="$(go env GOVERSION)" \
             -v "$GITHUB_WORKSPACE:/workspace" -w /workspace \
             i386/debian@sha256:1472b213f4cb123795a81213f85cb700cdcb497f774584c727d113fb4f91f2c8 \
-            sh build/ffmpeg/linux-386.sh
+            linux32 sh build/ffmpeg/linux-386.sh
       - name: Preserve Windows stage for native acceptance
         if: matrix.kind == 'windows'
         shell: bash
@@ -222,6 +226,7 @@ jobs:
   publish:
     needs: [prepare, build, windows-smoke]
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     environment: release
     permissions:
       contents: write
@@ -232,7 +237,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: '22'
+          node-version: '24'
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-assets-*

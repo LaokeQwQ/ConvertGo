@@ -2,8 +2,18 @@
 
 package config
 
-import "os"
+import (
+	"os"
+	"path/filepath"
+)
 
 func replaceFile(source, destination string) error {
-	return os.Rename(source, destination)
+	if err := os.Rename(source, destination); err != nil {
+		return err
+	}
+	if dir, err := os.Open(filepath.Dir(destination)); err == nil {
+		_ = dir.Sync()
+		_ = dir.Close()
+	}
+	return nil
 }

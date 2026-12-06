@@ -33,7 +33,7 @@ export interface MediaStream {
   height?: number
   frameRate?: string
   channels?: number
-  sampleRate?: number
+  sampleRate?: string | number
 }
 
 export interface MediaInfo {
@@ -58,13 +58,13 @@ export interface JobSpec {
   mode: 'individual' | 'concatenate'
   overwriteConfirmed: boolean
   profile: Profile
-  videoStream: number | null
+  videoStream?: number | null
   audioStreams: number[]
-  subtitleStream: number | null
+  subtitleStream?: number | null
   subtitleMode: 'none' | 'copy' | 'burn'
   trimStart: number
   trimEnd: number
-  crop: CropRect | null
+  crop?: CropRect | null
   width: number
   height: number
   frameRate: string
@@ -82,12 +82,20 @@ export interface Progress {
   speed: number
 }
 
+export interface QueueStatus {
+  started: boolean
+  paused: boolean
+}
+
 export interface Job {
   id: string
   spec: JobSpec
   state: JobState
   progress: Progress
   error: string
+  inputSizeBytes?: number
+  outputSizeBytes?: number
+  elapsedMs?: number
 }
 
 export interface Release {
@@ -107,4 +115,19 @@ export interface SourceFile {
   info?: MediaInfo
   error?: string
   output: string
+  probeToken?: number
+}
+
+export type ToastKind = 'info' | 'success' | 'warning' | 'error'
+
+export interface ToastItem {
+  id: number
+  kind: ToastKind
+  message: string
+}
+
+export interface JobsSummary {
+  active: number
+  queued: number
+  progressPercent: number | null
 }

@@ -25,6 +25,8 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -34,7 +36,11 @@ const (
 	maxManifestSize = 1 << 20
 	maxAssetSize    = 512 << 20
 	manifestName    = "update-manifest.json"
+	userAgent       = "ConvertGo"
+	checkTimeout    = 30 * time.Second
 )
+
+var downloadStallTimeout = 60 * time.Second
 
 const productionPublicKeyPEM = `-----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEAbG1swJYV/cc66ecIg+mAb6FP3D+eSSdHnvknMm3uBU0=
@@ -137,10 +143,22 @@ func Check(ctx context.Context, repository string, source UpdateSource) (Release
 	if !sourceAllowsURL(manifestLocation, source) {
 		return Release{}, errors.New("update manifest URL is outside the selected source")
 	}
+	resolvedManifestURL := manifestURL
+	baseCheckRedirect := client.CheckRedirect
+	client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+		if err := baseCheckRedirect(next, via); err != nil {
+			return err
+		}
+		if next.URL != nil && (sameOrigin(next.URL, manifestLocation) || path.Base(next.URL.Path) == manifestName) {
+			resolvedManifestURL = next.URL.String()
+		}
+		return nil
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, manifestURL, nil)
 	if err != nil {
 		return Release{}, fmt.Errorf("create update manifest request: %w", err)
 	}
+	req.Header.Set("User-Agent", userAgent)
 	resp, err := client.Do(req)
 	if err != nil {
 		return Release{}, fmt.Errorf("fetch update manifest: %w", err)
@@ -148,6 +166,9 @@ func Check(ctx context.Context, repository string, source UpdateSource) (Release
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return Release{}, fmt.Errorf("fetch update manifest: unexpected HTTP status %s", resp.Status)
+	}
+	if resp.Request != nil && resp.Request.URL != nil && (sameOrigin(resp.Request.URL, manifestLocation) || path.Base(resp.Request.URL.Path) == manifestName) {
+		resolvedManifestURL = resp.Request.URL.String()
 	}
 	body, err := readBounded(resp.Body, maxManifestSize)
 	if err != nil {
@@ -168,12 +189,18 @@ func Check(ctx context.Context, repository string, source UpdateSource) (Release
 		return Release{}, err
 	}
 	assets := make([]Asset, len(manifest.Assets))
+	seenTargets := make(map[RuntimeTarget]bool, len(manifest.Assets))
 	for i, record := range manifest.Assets {
+		target := RuntimeTarget{OS: record.OS, Arch: record.Arch}
+		if seenTargets[target] {
+			return Release{}, fmt.Errorf("manifest contains duplicate assets for %s/%s", record.OS, record.Arch)
+		}
+		seenTargets[target] = true
 		asset := Asset{OS: record.OS, Arch: record.Arch, Filename: record.Filename, SHA256: record.SHA256, Size: record.Size}
 		if err := validateAsset(asset, source); err != nil {
 			return Release{}, err
 		}
-		asset.URL, err = siblingAssetURL(manifestURL, asset.Filename)
+		asset.URL, err = siblingAssetURL(resolvedManifestURL, asset.Filename)
 		if err != nil {
 			return Release{}, fmt.Errorf("derive update asset URL: %w", err)
 		}
@@ -226,15 +253,18 @@ func Download(ctx context.Context, release Release, target RuntimeTarget, dst st
 	if err := validateAsset(*selected, release.source); err != nil {
 		return err
 	}
-	client, err := newHTTPClient(release.source)
+	client, err := newDownloadHTTPClient(release.source)
 	if err != nil {
 		return err
 	}
 	defer client.CloseIdleConnections()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, selected.URL, nil)
+	reqCtx, cancelReq := context.WithCancel(ctx)
+	defer cancelReq()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, selected.URL, nil)
 	if err != nil {
 		return fmt.Errorf("create asset request: %w", err)
 	}
+	req.Header.Set("User-Agent", userAgent)
 	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("download update asset: %w", err)
@@ -261,8 +291,10 @@ func Download(ctx context.Context, release Release, target RuntimeTarget, dst st
 			_ = os.Remove(tmpName)
 		}
 	}()
+	stallReader := newStallTimeoutReader(resp.Body, downloadStallTimeout, cancelReq)
+	defer stallReader.Close()
 	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(resp.Body, maxAssetSize+1))
+	n, err := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(stallReader, maxAssetSize+1))
 	if err != nil {
 		return fmt.Errorf("write update asset: %w", err)
 	}
@@ -279,7 +311,7 @@ func Download(ctx context.Context, release Release, target RuntimeTarget, dst st
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("close update asset: %w", err)
 	}
-	if err := os.Rename(tmpName, dst); err != nil {
+	if err := replaceUpdateFile(tmpName, dst); err != nil {
 		return fmt.Errorf("publish update asset: %w", err)
 	}
 	return nil
@@ -297,6 +329,7 @@ func githubManifestURL(ctx context.Context, client *http.Client, repository stri
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("User-Agent", userAgent)
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("fetch GitHub latest release: %w", err)
@@ -360,8 +393,12 @@ func validateSource(s UpdateSource) error {
 	return nil
 }
 
+func validAssetFilename(filename string) bool {
+	return filename != "" && filename != "." && filename != ".." && !strings.ContainsAny(filename, "/\\\x00")
+}
+
 func validateAsset(a Asset, source UpdateSource) error {
-	if a.OS == "" || a.Arch == "" || a.Filename == "" || strings.ContainsAny(a.Filename, "/\\\x00") {
+	if a.OS == "" || a.Arch == "" || !validAssetFilename(a.Filename) {
 		return errors.New("manifest contains invalid asset identity")
 	}
 	if a.Size <= 0 || a.Size > maxAssetSize {
@@ -397,7 +434,7 @@ func mirrorManifestURL(base string) (string, error) {
 }
 
 func siblingAssetURL(manifestURL, filename string) (string, error) {
-	if filename == "" || strings.ContainsAny(filename, "/\\\x00") {
+	if !validAssetFilename(filename) {
 		return "", errors.New("manifest asset filename is invalid")
 	}
 	u, err := parseHTTPSURL(manifestURL)
@@ -427,8 +464,26 @@ func parseHTTPSURL(raw string) (*url.URL, error) {
 	return u, nil
 }
 
+func normalizedPort(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return port
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return "443"
+	}
+	if strings.EqualFold(u.Scheme, "http") {
+		return "80"
+	}
+	return ""
+}
+
 func sameOrigin(a, b *url.URL) bool {
-	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Host, b.Host)
+	if a == nil || b == nil {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) &&
+		strings.EqualFold(a.Hostname(), b.Hostname()) &&
+		normalizedPort(a) == normalizedPort(b)
 }
 
 func approvedGitHubHost(host string) bool {
@@ -453,22 +508,99 @@ func sourceAllowsURL(u *url.URL, source UpdateSource) bool {
 }
 
 func newHTTPClient(source UpdateSource) (*http.Client, error) {
+	return newHTTPClientWithTimeout(source, checkTimeout)
+}
+
+func newDownloadHTTPClient(source UpdateSource) (*http.Client, error) {
+	return newHTTPClientWithTimeout(source, 0)
+}
+
+func newHTTPClientWithTimeout(source UpdateSource, totalTimeout time.Duration) (*http.Client, error) {
 	if err := validateSource(source); err != nil {
 		return nil, err
 	}
-	transport := &http.Transport{Proxy: nil, DialContext: (&net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}).DialContext, TLSHandshakeTimeout: 8 * time.Second, ResponseHeaderTimeout: 12 * time.Second, IdleConnTimeout: 30 * time.Second, MaxIdleConns: 8, MaxIdleConnsPerHost: 2, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: source.rootCAs}}
-	return &http.Client{Transport: transport, Timeout: 30 * time.Second, CheckRedirect: func(req *http.Request, via []*http.Request) error {
-		if len(via) >= 5 {
-			return errors.New("too many update redirects")
+	transport := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		TLSHandshakeTimeout:   8 * time.Second,
+		ResponseHeaderTimeout: 12 * time.Second,
+		IdleConnTimeout:       30 * time.Second,
+		MaxIdleConns:          8,
+		MaxIdleConnsPerHost:   2,
+		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: source.rootCAs},
+	}
+	return &http.Client{
+		Transport: transport,
+		Timeout:   totalTimeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("too many update redirects")
+			}
+			if req.URL.Scheme != "https" || req.URL.User != nil {
+				return errors.New("redirect URL must use HTTPS without credentials")
+			}
+			if !sourceAllowsURL(req.URL, source) {
+				return errors.New("redirect leaves the selected update hosts")
+			}
+			if req.Header.Get("User-Agent") == "" {
+				req.Header.Set("User-Agent", userAgent)
+			}
+			return nil
+		},
+	}, nil
+}
+
+type stallTimeoutReader struct {
+	r       io.Reader
+	timeout time.Duration
+	timer   *time.Timer
+	stalled atomic.Bool
+	mu      sync.Mutex
+	stopped bool
+}
+
+func newStallTimeoutReader(r io.Reader, timeout time.Duration, onStall func()) *stallTimeoutReader {
+	s := &stallTimeoutReader{r: r, timeout: timeout}
+	if timeout > 0 {
+		s.timer = time.AfterFunc(timeout, func() {
+			s.mu.Lock()
+			stopped := s.stopped
+			s.mu.Unlock()
+			if stopped {
+				return
+			}
+			s.stalled.Store(true)
+			if onStall != nil {
+				onStall()
+			}
+		})
+	}
+	return s
+}
+
+func (s *stallTimeoutReader) Read(p []byte) (int, error) {
+	n, err := s.r.Read(p)
+	if n > 0 && s.timer != nil {
+		s.mu.Lock()
+		if !s.stopped {
+			s.timer.Reset(s.timeout)
 		}
-		if req.URL.Scheme != "https" || req.URL.User != nil {
-			return errors.New("redirect URL must use HTTPS without credentials")
-		}
-		if !sourceAllowsURL(req.URL, source) {
-			return errors.New("redirect leaves the selected update hosts")
-		}
-		return nil
-	}}, nil
+		s.mu.Unlock()
+	}
+	if err != nil && !errors.Is(err, io.EOF) && s.stalled.Load() {
+		return n, fmt.Errorf("download stalled for %s without receiving data: %w", s.timeout, context.DeadlineExceeded)
+	}
+	return n, err
+}
+
+func (s *stallTimeoutReader) Close() {
+	if s.timer == nil {
+		return
+	}
+	s.mu.Lock()
+	s.stopped = true
+	s.timer.Stop()
+	s.mu.Unlock()
 }
 
 func decodeManifest(b []byte) (Manifest, error) {

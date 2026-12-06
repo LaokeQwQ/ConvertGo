@@ -2,6 +2,7 @@
 """Build one source-pinned FFmpeg sidecar bundle, without invoking application code."""
 import argparse
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,8 @@ import shlex
 import shutil
 import subprocess
 import tarfile
+import time
+import urllib.error
 import urllib.request
 
 HERE = Path(__file__).resolve().parent
@@ -20,6 +23,16 @@ LLVM = {
     "url": "https://github.com/mstorsjo/llvm-mingw/releases/download/20250709/llvm-mingw-20250709-ucrt-ubuntu-22.04-x86_64.tar.xz",
     "sha256": "60cafae6474c7411174cff1d4ba21a8e46cadbaeb05a1bace306add301628337",
 }
+VPX_TARGETS = {
+    "darwin-amd64": "x86_64-darwin21-gcc",
+    "darwin-arm64": "arm64-darwin21-gcc",
+    "windows-386": "x86-win32-gcc",
+    "windows-amd64": "x86_64-win64-gcc",
+    "windows-arm64": "arm64-win64-gcc",
+    "linux-386": "x86-linux-gcc",
+    "linux-amd64": "x86_64-linux-gcc",
+    "linux-arm64": "arm64-linux-gcc",
+}
 
 
 def digest(path):
@@ -27,21 +40,39 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def download(info, directory):
+def download(info, directory, attempts=4):
     directory.mkdir(parents=True, exist_ok=True)
     destination = directory / info["url"].rsplit("/", 1)[1]
     if not destination.exists() or digest(destination) != info["sha256"]:
         destination.unlink(missing_ok=True)
         temporary = destination.with_suffix(destination.suffix + ".partial")
-        try:
-            request = urllib.request.Request(info["url"], headers={"User-Agent": "ConvertGo-source-build"})
-            with urllib.request.urlopen(request, timeout=120) as response, temporary.open("wb") as output:
-                shutil.copyfileobj(response, output)
-            if digest(temporary) != info["sha256"]:
-                raise RuntimeError("source SHA-256 mismatch: " + info["url"])
-            temporary.replace(destination)
-        finally:
-            temporary.unlink(missing_ok=True)
+        last_error = None
+        for attempt in range(1, attempts + 1):
+            try:
+                temporary.unlink(missing_ok=True)
+                request = urllib.request.Request(info["url"], headers={"User-Agent": "ConvertGo-source-build"})
+                with urllib.request.urlopen(request, timeout=120) as response, temporary.open("wb") as output:
+                    shutil.copyfileobj(response, output)
+                if digest(temporary) != info["sha256"]:
+                    raise RuntimeError("source SHA-256 mismatch: " + info["url"])
+                temporary.replace(destination)
+                return destination
+            except urllib.error.HTTPError as exc:
+                if exc.code not in (408, 429) and 400 <= exc.code < 500:
+                    raise
+                last_error = exc
+            except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+                last_error = exc
+            finally:
+                temporary.unlink(missing_ok=True)
+            if attempt < attempts:
+                delay = min(30, 2 ** attempt)
+                print(
+                    f"download retry {attempt}/{attempts - 1} for {info['url']} after {last_error} (sleeping {delay}s)",
+                    flush=True,
+                )
+                time.sleep(delay)
+        raise RuntimeError(f"failed to download {info['url']} after {attempts} attempts: {last_error}") from last_error
     return destination
 
 
@@ -60,9 +91,15 @@ def extract(archive, directory):
 def toolchain(cache):
     archive = download(LLVM, cache)
     directory = cache / "llvm-mingw"
-    if not directory.exists():
-        extracted = extract(archive, cache / "llvm-unpack")
-        shutil.move(str(extracted), directory)
+    marker = directory / ".sha256"
+    if not directory.exists() or not marker.is_file() or marker.read_text().strip() != LLVM["sha256"]:
+        if directory.exists():
+            shutil.rmtree(directory)
+        unpack = cache / "llvm-unpack"
+        extracted = extract(archive, unpack)
+        (extracted / ".sha256").write_text(LLVM["sha256"] + "\n")
+        shutil.move(str(extracted), str(directory))
+        shutil.rmtree(unpack, ignore_errors=True)
     return directory
 
 
@@ -103,21 +140,25 @@ class Builder:
             machine = platform.machine().lower()
             accepted = {"386": ("i386", "i486", "i586", "i686"), "amd64": ("x86_64", "amd64"), "arm64": ("aarch64", "arm64")}
             if platform.system() != expected or machine not in accepted[self.goarch]:
-                # Linux i386 userlands still report the x86_64 kernel architecture.
+                # Linux i386 userlands without linux32 still report the x86_64 kernel architecture.
                 if not (self.os == "linux" and self.goarch == "386" and platform.architecture()[0] == "32bit"):
                     raise RuntimeError("use a native target userland for " + target)
+        compile_flags = "-O2" if self.cross else "-O2 -fPIC"
         self.env.update({"CC": self.cc, "CXX": self.cxx, "AR": self.ar, "RANLIB": self.ranlib,
-                         "CFLAGS": "-O2 -fPIC", "CXXFLAGS": "-O2 -fPIC",
+                         "CFLAGS": compile_flags, "CXXFLAGS": compile_flags,
                          "PKG_CONFIG_PATH": "", "PKG_CONFIG_LIBDIR": str(self.prefix / "lib/pkgconfig") + os.pathsep + str(self.prefix / "share/pkgconfig")})
         if self.os == "darwin":
             self.env["MACOSX_DEPLOYMENT_TARGET"] = "12.0"
+        pkg_config = shutil.which("pkg-config")
+        if not pkg_config:
+            raise RuntimeError("pkg-config is required on PATH to build FFmpeg dependencies")
         self.work.mkdir(parents=True, exist_ok=True)
         self.prefix.mkdir(parents=True, exist_ok=True)
         self.meson_file = self.work / "meson.ini"
         self.meson_file.write_text("[binaries]\n" + "\n".join(
-            key + " = " + repr(value) for key, value in {"c": self.cc, "cpp": self.cxx, "ar": self.ar, "strip": self.strip, "pkg-config": shutil.which("pkg-config")}.items()) +
+            key + " = " + repr(value) for key, value in {"c": self.cc, "cpp": self.cxx, "ar": self.ar, "strip": self.strip, "pkg-config": pkg_config}.items()) +
             "\n[properties]\nneeds_exe_wrapper = " + ("true" if self.cross else "false") +
-            "\n[host_machine]\nsystem = '" + self.os.replace("darwin", "darwin") + "'\ncpu_family = '" + self.config["cpu_family"] + "'\ncpu = '" + self.config["arch"] + "'\nendian = 'little'\n")
+            "\n[host_machine]\nsystem = '" + self.os + "'\ncpu_family = '" + self.config["cpu_family"] + "'\ncpu = '" + self.config["arch"] + "'\nendian = 'little'\n")
 
     def run(self, command, cwd, env=None):
         command = [str(arg) for arg in command]
@@ -155,7 +196,7 @@ class Builder:
     def autotools(self, name, options):
         source = self.source(name)
         command = [source / "configure", "--prefix=" + str(self.prefix), "--libdir=" + str(self.prefix / "lib"), "--disable-shared", "--enable-static"]
-        if self.cross:
+        if self.cross or self.target == "linux-386":
             command += ["--host=" + self.config["host"]]
         self.run(command + options, source)
         self.run(["make", "-j" + self.jobs], source)
@@ -187,33 +228,73 @@ class Builder:
         self.meson("fribidi", ["-Ddocs=false", "-Dbin=false", "-Dtests=false"])
         if self.os == "linux":
             self.autotools("fontconfig", ["--disable-docs", "--disable-nls", "--disable-libxml2", "--enable-iconv=no", "--with-expat=" + str(self.prefix), "--with-default-fonts=/usr/share/fonts", "--with-add-fonts=/usr/local/share/fonts", "--with-cache-dir=/var/cache/fontconfig", "--sysconfdir=/etc", "--localstatedir=/var", "--with-baseconfigdir=/etc/fonts"])
-        self.autotools("libass", ["--disable-libunibreak", "--disable-test", "--disable-compare", "--disable-asm"] + ([] if self.os == "linux" else ["--disable-fontconfig"]))
+        # libass 0.17.3 has an aarch64 assembly alignment issue on strict compilers (fixed in 0.17.4); keep asm enabled on x86/x86_64.
+        libass_flags = ["--disable-libunibreak", "--disable-test", "--disable-compare"]
+        if self.os != "linux":
+            libass_flags.append("--disable-fontconfig")
+        if self.goarch == "arm64":
+            libass_flags.append("--disable-asm")
+        self.autotools("libass", libass_flags)
         source = self.source("x264")
-        flags = ["--prefix=" + str(self.prefix), "--enable-static", "--enable-pic", "--disable-cli", "--disable-opencl", "--disable-asm"]
+        flags = ["--prefix=" + str(self.prefix), "--enable-static", "--disable-cli", "--disable-opencl"]
+        if not self.cross:
+            flags.append("--enable-pic")
         if self.cross:
             flags += ["--host=" + self.config["host"], "--cross-prefix=" + str(self.llvm / "bin" / (self.config["host"] + "-"))]
-        self.run([source / "configure"] + flags, source)
-        self.run(["make", "-j" + self.jobs], source)
-        self.run(["make", "install-lib-static", "install-lib-dev"], source)
-        self.cmake("x265", ["-DENABLE_SHARED=OFF", "-DENABLE_CLI=OFF", "-DENABLE_ASSEMBLY=OFF", "-DENABLE_LIBNUMA=OFF", "-DENABLE_SVT_HEVC=OFF"], "source")
+        elif self.target == "linux-386":
+            flags += ["--host=" + self.config["host"]]
+        x264_env = dict(self.env, AS=self.cc) if self.goarch == "arm64" else self.env
+        self.run([source / "configure"] + flags, source, env=x264_env)
+        self.run(["make", "-j" + self.jobs], source, env=x264_env)
+        self.run(["make", "install-lib-static", "install-lib-dev"], source, env=x264_env)
+        enable_x265_asm = self.goarch == "amd64" or (self.goarch == "arm64" and not self.cross)
+        x265_flags = [
+            "-DENABLE_SHARED=OFF",
+            "-DENABLE_CLI=OFF",
+            "-DENABLE_ASSEMBLY=" + ("ON" if enable_x265_asm else "OFF"),
+            "-DENABLE_LIBNUMA=OFF",
+            "-DENABLE_SVT_HEVC=OFF",
+        ]
+        if enable_x265_asm and self.goarch == "amd64":
+            x265_flags.append("-DCMAKE_ASM_NASM_COMPILER=nasm")
+        self.cmake("x265", x265_flags, "source")
         source = self.source("vpx")
-        self.run([source / "configure", "--prefix=" + str(self.prefix), "--target=generic-gnu", "--enable-pic", "--disable-shared", "--enable-static", "--disable-examples", "--disable-tools", "--disable-docs", "--disable-unit-tests", "--disable-vp8", "--enable-vp9"], source)
-        self.run(["make", "-j" + self.jobs], source)
-        self.run(["make", "install"], source)
-        self.autotools("opus", ["--disable-extra-programs", "--disable-doc", "--disable-intrinsics"])
+        vpx_flags = [
+            "--prefix=" + str(self.prefix),
+            "--target=" + VPX_TARGETS[self.target],
+            "--disable-shared",
+            "--enable-static",
+            "--disable-examples",
+            "--disable-tools",
+            "--disable-docs",
+            "--disable-unit-tests",
+            "--disable-vp8",
+            "--enable-vp9",
+        ]
+        if not self.cross:
+            vpx_flags.append("--enable-pic")
+        vpx_env = dict(self.env, LD=self.cc, STRIP=self.strip)
+        self.run([source / "configure"] + vpx_flags, source, env=vpx_env)
+        self.run(["make", "-j" + self.jobs], source, env=vpx_env)
+        self.run(["make", "install"], source, env=vpx_env)
+        self.autotools("opus", ["--disable-extra-programs", "--disable-doc"])
         self.autotools("lame", ["--disable-frontend", "--disable-decoder", "--disable-gtktest"])
         if "nvenc" in self.config["hardware"]:
             source = self.source("nvcodec")
             self.run(["make", "install", "PREFIX=" + str(self.prefix)], source)
         source = self.source("ffmpeg")
-        flags = ["--prefix=" + str(self.prefix), "--arch=" + self.config["arch"], "--target-os=" + self.os.replace("darwin", "darwin").replace("windows", "mingw32"),
+        target_os = "mingw32" if self.os == "windows" else self.os
+        flags = ["--prefix=" + str(self.prefix), "--arch=" + self.config["arch"], "--target-os=" + target_os,
                  "--cc=" + self.cc, "--cxx=" + self.cxx, "--ld=" + self.cxx, "--ar=" + self.ar, "--ranlib=" + self.ranlib, "--strip=" + self.strip,
                  "--enable-gpl", "--enable-static", "--disable-shared", "--disable-autodetect", "--disable-debug", "--disable-doc", "--disable-ffplay",
-                 "--disable-network", "--disable-devices", "--disable-x86asm", "--pkg-config=pkg-config", "--pkg-config-flags=--static",
+                 "--disable-network", "--disable-devices", "--pkg-config=pkg-config", "--pkg-config-flags=--static",
                  "--extra-cflags=-I" + str(self.prefix / "include"), "--extra-ldflags=-L" + str(self.prefix / "lib") + (" -static" if self.cross else ""),
                  "--extra-libs=" + ("-lc++ -lwinpthread -lm" if self.cross else "-lc++ -lm" if self.os == "darwin" else "-lstdc++ -lpthread -lm"),
                  "--enable-zlib", "--enable-libx264", "--enable-libx265", "--enable-libvpx", "--enable-libopus", "--enable-libmp3lame", "--enable-libass",
                  "--enable-libfreetype", "--enable-libfribidi", "--enable-libharfbuzz"]
+        if self.target == "linux-386":
+            # 32-bit x86 ELF PIC reserves %ebx, which conflicts with FFmpeg x86asm registers.
+            flags.append("--disable-x86asm")
         if self.cross:
             flags += ["--enable-cross-compile", "--cross-prefix=" + str(self.llvm / "bin" / (self.config["host"] + "-"))]
         if self.os == "linux":
@@ -253,7 +334,12 @@ class Builder:
             directory.mkdir()
             root = self.license_sources[name]
             for path in root.rglob("*"):
-                if path.is_file() and (path.name.upper().startswith(("COPYING", "LICENSE", "NOTICE")) or path.name in ("FTL.TXT", "GPLv2.TXT", "AUTHORS")):
+                upper = path.name.upper()
+                if path.is_file() and (
+                    upper.startswith(("COPYING", "LICENSE", "NOTICE"))
+                    or path.name in ("FTL.TXT", "GPLv2.TXT", "AUTHORS", "PATENTS")
+                    or (name == "nvcodec" and upper.startswith("README"))
+                ):
                     relative = path.relative_to(root)
                     destination = directory / relative
                     destination.parent.mkdir(parents=True, exist_ok=True)

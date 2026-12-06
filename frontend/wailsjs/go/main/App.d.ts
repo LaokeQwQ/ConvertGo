@@ -9,9 +9,15 @@ import {media} from '../models';
 
 export function AddJob(arg1:model.JobSpec):Promise<model.Job>;
 
+export function CancelAllJobs():Promise<void>;
+
 export function CancelJob(arg1:string):Promise<void>;
 
 export function CheckForUpdate():Promise<update.Release>;
+
+export function ClearFinishedJobs():Promise<number>;
+
+export function DeleteProfile(arg1:string):Promise<void>;
 
 export function DownloadUpdate(arg1:string):Promise<string>;
 
@@ -21,6 +27,10 @@ export function GetCurrentVersion():Promise<string>;
 
 export function GetJobs():Promise<Array<model.Job>>;
 
+export function GetMaxConcurrency():Promise<number>;
+
+export function GetQueueStatus():Promise<main.QueueStatus>;
+
 export function GetSettings():Promise<config.Settings>;
 
 export function GetSleepInhibitionStatus():Promise<main.SleepInhibitionStatus>;
@@ -29,9 +39,17 @@ export function ListFonts():Promise<Array<string>>;
 
 export function ListProfiles():Promise<Array<config.Profile>>;
 
+export function PauseQueue():Promise<void>;
+
 export function ProbeFile(arg1:string):Promise<media.MediaInfo>;
 
 export function RemoveJob(arg1:string):Promise<void>;
+
+export function RetryFailedJobs():Promise<number>;
+
+export function RetryJob(arg1:string):Promise<model.Job>;
+
+export function RevealInFolder(arg1:string):Promise<void>;
 
 export function SaveProfile(arg1:config.Profile):Promise<void>;
 
@@ -40,5 +58,9 @@ export function SaveSettings(arg1:config.Settings):Promise<void>;
 export function SelectFFmpegPath():Promise<string>;
 
 export function SelectFiles():Promise<Array<string>>;
+
+export function SelectOutputDirectory():Promise<string>;
+
+export function SelectOutputFile(arg1:string, arg2:string):Promise<string>;
 
 export function StartQueue():Promise<void>;

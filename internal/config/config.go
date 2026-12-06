@@ -45,10 +45,17 @@ func DefaultSettings() Settings {
 }
 
 func defaultsFor(locale, font string) Settings {
-	locale = strings.ReplaceAll(strings.SplitN(strings.SplitN(locale, ".", 2)[0], "@", 2)[0], "_", "-")
-	switch strings.ToLower(locale) {
-	case "en-us":
+	cleaned := strings.TrimSpace(locale)
+	cleaned = strings.SplitN(cleaned, ":", 2)[0]
+	cleaned = strings.SplitN(cleaned, ".", 2)[0]
+	cleaned = strings.SplitN(cleaned, "@", 2)[0]
+	cleaned = strings.ReplaceAll(cleaned, "_", "-")
+	lower := strings.ToLower(cleaned)
+	switch {
+	case lower == "en" || strings.HasPrefix(lower, "en-"):
 		locale = "en-US"
+	case lower == "zh" || strings.HasPrefix(lower, "zh-"):
+		locale = "zh-CN"
 	default:
 		locale = "zh-CN"
 	}
@@ -72,8 +79,8 @@ func (s Settings) Validate() error {
 			}
 		}
 	}
-	if strings.TrimSpace(s.FontFamily) == "" || strings.ContainsRune(s.FontFamily, 0) {
-		return errors.New("font_family must contain a font family name")
+	if s.FontFamily != "" && (strings.TrimSpace(s.FontFamily) == "" || strings.ContainsRune(s.FontFamily, 0)) {
+		return errors.New("font_family must be empty or contain a font family name without NUL bytes")
 	}
 	if s.MaxConcurrentJobs < 1 {
 		return errors.New("max_concurrent_jobs must be at least 1")
@@ -86,7 +93,7 @@ func (s Settings) Validate() error {
 	}
 	if s.UpdateMirrorURL != "" {
 		mirror, err := url.Parse(s.UpdateMirrorURL)
-		if err != nil || mirror.Scheme != "https" || mirror.Hostname() == "" || mirror.User != nil || mirror.RawQuery != "" || mirror.ForceQuery || mirror.Fragment != "" || mirror.Opaque != "" {
+		if err != nil || mirror.Scheme != "https" || mirror.Hostname() == "" || mirror.User != nil || mirror.RawQuery != "" || mirror.ForceQuery || mirror.Fragment != "" || strings.Contains(s.UpdateMirrorURL, "#") || mirror.Opaque != "" {
 			return errors.New("update_mirror_url must be an absolute HTTPS URL without credentials, query, or fragment")
 		}
 	}
@@ -104,14 +111,31 @@ func (p Profile) Validate() error {
 			return fmt.Errorf("profile %s must be nonempty and contain no NUL bytes", field.name)
 		}
 	}
-	if strings.ContainsRune(p.VideoEncoder, 0) || strings.ContainsRune(p.AudioEncoder, 0) {
-		return errors.New("profile encoder names must not contain NUL bytes")
+	for _, encoder := range []struct{ name, value string }{{"video_encoder", p.VideoEncoder}, {"audio_encoder", p.AudioEncoder}} {
+		if strings.ContainsRune(encoder.value, 0) {
+			return errors.New("profile encoder names must not contain NUL bytes")
+		}
+		if encoder.value != "" {
+			trimmed := strings.TrimSpace(encoder.value)
+			if trimmed == "" || strings.HasPrefix(trimmed, "-") {
+				return fmt.Errorf("profile %s %q is invalid", encoder.name, encoder.value)
+			}
+		}
 	}
 	for _, options := range []map[string]string{p.VideoOptions, p.AudioOptions} {
+		seen := make(map[string]string, len(options))
 		for key, value := range options {
 			if strings.TrimSpace(key) == "" || strings.ContainsRune(key, 0) || strings.ContainsRune(value, 0) {
 				return errors.New("profile options require nonempty keys and no NUL bytes")
 			}
+			if IsReservedEncoderOption(key) {
+				return fmt.Errorf("profile option %q is reserved", key)
+			}
+			norm := normalizeEncoderOptionKey(key)
+			if prev, exists := seen[norm]; exists {
+				return fmt.Errorf("profile option %q duplicates %q", key, prev)
+			}
+			seen[norm] = key
 		}
 	}
 	return nil

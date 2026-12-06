@@ -6,12 +6,24 @@ export function AddJob(arg1) {
   return window['go']['main']['App']['AddJob'](arg1);
 }
 
+export function CancelAllJobs() {
+  return window['go']['main']['App']['CancelAllJobs']();
+}
+
 export function CancelJob(arg1) {
   return window['go']['main']['App']['CancelJob'](arg1);
 }
 
 export function CheckForUpdate() {
   return window['go']['main']['App']['CheckForUpdate']();
+}
+
+export function ClearFinishedJobs() {
+  return window['go']['main']['App']['ClearFinishedJobs']();
+}
+
+export function DeleteProfile(arg1) {
+  return window['go']['main']['App']['DeleteProfile'](arg1);
 }
 
 export function DownloadUpdate(arg1) {
@@ -30,6 +42,14 @@ export function GetJobs() {
   return window['go']['main']['App']['GetJobs']();
 }
 
+export function GetMaxConcurrency() {
+  return window['go']['main']['App']['GetMaxConcurrency']();
+}
+
+export function GetQueueStatus() {
+  return window['go']['main']['App']['GetQueueStatus']();
+}
+
 export function GetSettings() {
   return window['go']['main']['App']['GetSettings']();
 }
@@ -46,12 +66,28 @@ export function ListProfiles() {
   return window['go']['main']['App']['ListProfiles']();
 }
 
+export function PauseQueue() {
+  return window['go']['main']['App']['PauseQueue']();
+}
+
 export function ProbeFile(arg1) {
   return window['go']['main']['App']['ProbeFile'](arg1);
 }
 
 export function RemoveJob(arg1) {
   return window['go']['main']['App']['RemoveJob'](arg1);
+}
+
+export function RetryFailedJobs() {
+  return window['go']['main']['App']['RetryFailedJobs']();
+}
+
+export function RetryJob(arg1) {
+  return window['go']['main']['App']['RetryJob'](arg1);
+}
+
+export function RevealInFolder(arg1) {
+  return window['go']['main']['App']['RevealInFolder'](arg1);
 }
 
 export function SaveProfile(arg1) {
@@ -68,6 +104,14 @@ export function SelectFFmpegPath() {
 
 export function SelectFiles() {
   return window['go']['main']['App']['SelectFiles']();
+}
+
+export function SelectOutputDirectory() {
+  return window['go']['main']['App']['SelectOutputDirectory']();
+}
+
+export function SelectOutputFile(arg1, arg2) {
+  return window['go']['main']['App']['SelectOutputFile'](arg1, arg2);
 }
 
 export function StartQueue() {

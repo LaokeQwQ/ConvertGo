@@ -39,4 +39,4 @@ python3 build/ffmpeg/release.py stage --target linux-386 --version "$VERSION"
 WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1 dbus-run-session -- xvfb-run -a \
   python3 build/ffmpeg/smoke.py --target linux-386 --stage build/ffmpeg/_stage/linux-386 \
   --report dist/linux-386.smoke.json
-python3 build/ffmpeg/release.py package --target linux-386 --version "$VERSION"
+python3 build/ffmpeg/release.py package --target linux-386 --version "$VERSION" --reuse-stage

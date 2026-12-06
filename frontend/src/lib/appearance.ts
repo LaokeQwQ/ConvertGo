@@ -7,6 +7,8 @@ export const themeTokens = {
   dark: { canvas: '#1F2521', surface: '#2A322D', ink: '#EEF1EA', muted: '#B7C0B8', rule: '#46504A', accent: '#E89A74' },
 } as const
 
+export const defaultFontStack = 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif'
+
 export function defaults(languages: readonly string[] = []): Settings {
   return {
     locale: resolveLocale(languages), theme: 'system', accent_hex: '', font_family: '', ffmpeg_path: '',
@@ -37,36 +39,93 @@ export function accentForeground(hex: string): string {
   return contrast(hex, '#FFFFFF') >= contrast(hex, '#242A26') ? '#FFFFFF' : '#242A26'
 }
 
-export function validAccent(hex: string): boolean {
-  return hex === '' || (/^#[\da-f]{6}$/i.test(hex) && contrast(hex, accentForeground(hex)) >= 4.5)
+export function validAccent(hex: string, theme?: 'light' | 'dark'): boolean {
+  const value = hex.trim()
+  if (value === '') return true
+  if (!/^#[\da-f]{6}$/i.test(value)) return false
+  if (contrast(value, accentForeground(value)) < 4.5) return false
+  if (theme) {
+    const tokens = themeTokens[theme]
+    if (contrast(value, tokens.rule) < 3.0 || contrast(value, tokens.canvas) < 3.0) return false
+  }
+  return true
 }
 
 export function validMirror(value: string): boolean {
+  const trimmed = value.trim()
+  if (!trimmed || trimmed.includes('?') || trimmed.includes('#')) return false
   try {
-    const url = new URL(value)
+    const url = new URL(trimmed)
     return url.protocol === 'https:' && !url.username && !url.password && !url.search && !url.hash
   } catch {
     return false
   }
 }
 
-export function settingsError(settings: Settings): 'invalidAccent' | 'invalidConcurrency' | 'invalidMirror' | 'invalidFFmpegPath' | null {
-  if (!validAccent(settings.accent_hex)) return 'invalidAccent'
-  if (!Number.isInteger(settings.max_concurrent_jobs) || settings.max_concurrent_jobs < 1) return 'invalidConcurrency'
+export function settingsError(
+  settings: Settings,
+  systemDark = false,
+  maxConcurrency: number | null = null,
+): 'invalidAccent' | 'invalidConcurrency' | 'invalidMirror' | 'invalidFFmpegPath' | null {
+  const theme = resolvedTheme(settings.theme, systemDark)
+  if (!validAccent(settings.accent_hex.trim(), theme)) return 'invalidAccent'
+  if (!Number.isInteger(settings.max_concurrent_jobs) || settings.max_concurrent_jobs < 1 || (maxConcurrency !== null && settings.max_concurrent_jobs > maxConcurrency)) {
+    return 'invalidConcurrency'
+  }
   if (settings.update_source === 'mirror' && !validMirror(settings.update_mirror_url)) return 'invalidMirror'
-  if (settings.ffmpeg_path && !isLocalPath(settings.ffmpeg_path)) return 'invalidFFmpegPath'
+  const ffmpeg = settings.ffmpeg_path.trim()
+  if (ffmpeg && !isLocalPath(ffmpeg)) return 'invalidFFmpegPath'
   return null
+}
+
+let lastWindowThemeKey = ''
+
+function syncWailsWindowTheme(settingTheme: Theme, effectiveTheme: 'light' | 'dark'): void {
+  if (typeof window === 'undefined') return
+  const key = `${settingTheme}:${effectiveTheme}`
+  if (key === lastWindowThemeKey) return
+  const runtime = (window as unknown as { runtime?: Record<string, unknown> }).runtime
+  if (!runtime) return
+  lastWindowThemeKey = key
+  if (typeof runtime.WindowSetBackgroundColour === 'function') {
+    const setBg = runtime.WindowSetBackgroundColour as (r: number, g: number, b: number, a: number) => void
+    if (effectiveTheme === 'dark') setBg(31, 37, 33, 255)
+    else setBg(245, 243, 237, 255)
+  }
+  if (settingTheme === 'system' && typeof runtime.WindowSetSystemDefaultTheme === 'function') {
+    ;(runtime.WindowSetSystemDefaultTheme as () => void)()
+  } else if (effectiveTheme === 'dark' && typeof runtime.WindowSetDarkTheme === 'function') {
+    ;(runtime.WindowSetDarkTheme as () => void)()
+  } else if (effectiveTheme === 'light' && typeof runtime.WindowSetLightTheme === 'function') {
+    ;(runtime.WindowSetLightTheme as () => void)()
+  }
 }
 
 export function applyAppearance(settings: Settings, fonts: readonly string[], systemDark: boolean): void {
   const root = document.documentElement
   const theme = resolvedTheme(settings.theme, systemDark)
-  root.dataset.theme = theme
-  root.lang = settings.locale
-  root.style.colorScheme = theme
-  const accent = validAccent(settings.accent_hex) && settings.accent_hex ? settings.accent_hex : themeTokens[theme].accent
-  root.style.setProperty('--accent', accent)
-  root.style.setProperty('--accent-ink', accentForeground(accent))
+  if (root.dataset.theme !== theme) root.dataset.theme = theme
+  if (root.lang !== settings.locale) root.lang = settings.locale
+  if (root.style.colorScheme !== theme) root.style.colorScheme = theme
+
+  const trimmedAccent = settings.accent_hex.trim()
+  const accent = trimmedAccent && validAccent(trimmedAccent, theme) ? trimmedAccent : themeTokens[theme].accent
+  const accentInk = accentForeground(accent)
+  if (root.style.getPropertyValue('--accent') !== accent) root.style.setProperty('--accent', accent)
+  if (root.style.getPropertyValue('--accent-ink') !== accentInk) root.style.setProperty('--accent-ink', accentInk)
+
   const family = fonts.includes(settings.font_family) ? settings.font_family : ''
-  root.style.setProperty('--ui-font', family ? `${JSON.stringify(family)}, system-ui, sans-serif` : 'system-ui, sans-serif')
+  const fontStack = family ? `${JSON.stringify(family)}, ${defaultFontStack}` : defaultFontStack
+  if (root.style.getPropertyValue('--ui-font') !== fontStack) root.style.setProperty('--ui-font', fontStack)
+
+  syncWailsWindowTheme(settings.theme, theme)
+}
+
+export function setWindowTitle(title: string): void {
+  if (typeof document !== 'undefined') document.title = title
+  if (typeof window === 'undefined') return
+  const runtime = (window as unknown as { runtime?: Record<string, unknown> }).runtime
+  if (typeof runtime?.WindowSetTitle === 'function') {
+    ;(runtime.WindowSetTitle as (value: string) => void)(title)
+  }
 }

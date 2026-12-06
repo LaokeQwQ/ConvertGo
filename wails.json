@@ -9,5 +9,12 @@
   "author": {
     "name": "LaokeQwQ",
     "email": "78360142+LaokeQwQ@users.noreply.github.com"
+  },
+  "info": {
+    "companyName": "LaokeQwQ",
+    "productName": "ConvertGo",
+    "productVersion": "0.1.0",
+    "copyright": "Copyright (c) LaokeQwQ",
+    "comments": "Local desktop media transcoder powered by Go, Wails, and FFmpeg"
   }
 }
