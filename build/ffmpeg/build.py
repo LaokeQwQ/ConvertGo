@@ -41,6 +41,10 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+class DownloadChecksumError(RuntimeError):
+    pass
+
+
 def download(info, directory, attempts=4):
     directory.mkdir(parents=True, exist_ok=True)
     destination = directory / info["url"].rsplit("/", 1)[1]
@@ -55,14 +59,14 @@ def download(info, directory, attempts=4):
                 with urllib.request.urlopen(request, timeout=120) as response, temporary.open("wb") as output:
                     shutil.copyfileobj(response, output)
                 if digest(temporary) != info["sha256"]:
-                    raise RuntimeError("source SHA-256 mismatch: " + info["url"])
+                    raise DownloadChecksumError("source SHA-256 mismatch: " + info["url"])
                 temporary.replace(destination)
                 return destination
             except urllib.error.HTTPError as exc:
                 if exc.code not in (408, 429) and 400 <= exc.code < 500:
                     raise
                 last_error = exc
-            except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+            except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, DownloadChecksumError) as exc:
                 last_error = exc
             finally:
                 temporary.unlink(missing_ok=True)
@@ -372,7 +376,7 @@ class Builder:
         flags = ["--prefix=" + str(self.prefix), "--arch=" + self.config["arch"], "--target-os=" + target_os,
                  "--cc=" + self.cc, "--cxx=" + self.cxx, "--ld=" + self.cxx, "--ar=" + self.ar, "--ranlib=" + self.ranlib, "--strip=" + self.strip,
                  "--enable-gpl", "--enable-static", "--disable-shared", "--disable-autodetect", "--disable-debug", "--disable-doc", "--disable-ffplay",
-                 "--disable-network", "--disable-devices", "--pkg-config=pkg-config", "--pkg-config-flags=--static",
+                 "--disable-network", "--disable-devices", "--enable-indev=lavfi", "--pkg-config=pkg-config", "--pkg-config-flags=--static",
                  "--extra-cflags=-I" + str(self.prefix / "include"), "--extra-ldflags=-L" + str(self.prefix / "lib") + (" -static" if self.cross else ""),
                  "--extra-libs=" + ("-lc++ -lwinpthread -lm" if self.cross else "-lc++ -lm" if self.os == "darwin" else "-lstdc++ -lpthread -lm"),
                  "--enable-zlib", "--enable-libx264", "--enable-libx265", "--enable-libvpx", "--enable-libopus", "--enable-libmp3lame", "--enable-libass",
@@ -438,7 +442,9 @@ class Builder:
         recipe = self.output / "build-recipe"
         recipe.mkdir()
         for filename in ("build.py", "sources.lock.json", "targets.json", "BUILDING.txt", "THIRD_PARTY_NOTICES.txt"):
-            shutil.copy2(HERE / filename, recipe / filename)
+            copied = recipe / filename
+            shutil.copy2(HERE / filename, copied)
+            copied.chmod(0o644)
         for name in ("BUILDING.txt", "THIRD_PARTY_NOTICES.txt"):
             shutil.copy2(HERE / name, self.output / name)
         metadata = {"target": self.target, "ffmpeg_version": SOURCES["ffmpeg"]["version"], "configure_flags": self.ffmpeg_flags,
