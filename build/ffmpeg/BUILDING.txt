@@ -29,9 +29,8 @@ media file belongs in Git.
 
 Required build tools
 --------------------
-Python 3.11 or newer with tarfile's data extraction filter (security-backported
-distribution builds qualify), a C/C++ compiler, GNU make, CMake, Ninja, Meson, pkg-config, autoconf, automake,
-libtool and nasm. A build needs HTTPS access to the exact upstream source
+Python 3.11 or newer, a C/C++ compiler, GNU make, CMake, Ninja, Meson, pkg-config, autoconf, automake,
+libtool, nasm and (on Linux) gperf. A build needs HTTPS access to the exact upstream source
 URLs in the lockfile. CMake's static-library settings and the isolated
 PKG_CONFIG_LIBDIR prevent accidental use of host codec-library packages.
 System compiler/OS libraries remain platform prerequisites.

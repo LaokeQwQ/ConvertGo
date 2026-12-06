@@ -123,7 +123,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential cmake ninja-build meson pkg-config nasm yasm \
-            autoconf automake libtool libgtk-3-dev libwebkit2gtk-4.1-dev xvfb xauth dbus-x11 \
+            autoconf automake libtool gperf libgtk-3-dev libwebkit2gtk-4.1-dev xvfb xauth dbus-x11 \
             fontconfig fonts-dejavu-core nsis
       - name: Install macOS build dependencies
         if: runner.os == 'macOS'
