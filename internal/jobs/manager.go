@@ -20,6 +20,12 @@ import (
 
 const progressEmitInterval = 120 * time.Millisecond
 
+var (
+	errManagerShutdown = errors.New("job manager is shut down")
+	errJobNotFound     = errors.New("job not found")
+	errJobNotRetryable = errors.New("only failed or cancelled jobs can be retried")
+)
+
 type OutputExistsError struct{ Path string }
 
 func (e *OutputExistsError) Error() string { return "OUTPUT_EXISTS: " + e.Path }
@@ -44,6 +50,7 @@ type Manager struct {
 	wake            chan struct{}
 	processChanged  chan struct{}
 	started         bool
+	paused          bool
 	workers         sync.WaitGroup
 
 	// Ordered asynchronous job:changed dispatcher. Lock ordering is always
@@ -94,16 +101,14 @@ func (m *Manager) SetMaxConcurrent(max int) error {
 	m.mu.Lock()
 	if m.shutdown {
 		m.mu.Unlock()
-		return errors.New("job manager is shut down")
+		return errManagerShutdown
 	}
 	m.maxConcurrent = max
 	m.wakeProcessWaitersLocked()
-	started := m.started
+	shouldWake := m.started && !m.paused
 	m.mu.Unlock()
-	if started {
-		for range runtime.NumCPU() {
-			m.signal()
-		}
+	if shouldWake {
+		m.notifyWorkers()
 	}
 	return nil
 }
@@ -240,6 +245,7 @@ func (m *Manager) Add(spec model.JobSpec) (model.Job, error) {
 	// Probe using media.Probe's own bounded semaphore and short-lived cache
 	// (decoupled from activeProcesses so Add never deadlocks while encodes run).
 	infos := make([]media.MediaInfo, len(spec.Inputs))
+	var inputSizeBytes int64
 	for i, absoluteInput := range spec.Inputs {
 		info, probeErr := media.Probe(lifeCtx, engine.FFprobePath(), absoluteInput)
 		if probeErr != nil {
@@ -248,6 +254,15 @@ func (m *Manager) Add(spec model.JobSpec) (model.Job, error) {
 		infos[i] = info
 		if err := validateSpecForInput(spec, info); err != nil {
 			return model.Job{}, fmt.Errorf("input %q: %w", absoluteInput, err)
+		}
+		size := info.SizeBytes
+		if size <= 0 {
+			if st, statErr := os.Stat(absoluteInput); statErr == nil && st.Size() > 0 {
+				size = st.Size()
+			}
+		}
+		if size > 0 {
+			inputSizeBytes += size
 		}
 	}
 	if spec.Mode == model.JobModeConcatenate {
@@ -267,11 +282,16 @@ func (m *Manager) Add(spec model.JobSpec) (model.Job, error) {
 	if err != nil {
 		return model.Job{}, err
 	}
-	job := model.Job{ID: id, Spec: cloneJobSpec(spec), State: model.JobQueued}
+	job := model.Job{
+		ID:             id,
+		Spec:           cloneJobSpec(spec),
+		State:          model.JobQueued,
+		InputSizeBytes: inputSizeBytes,
+	}
 	m.mu.Lock()
 	if m.shutdown {
 		m.mu.Unlock()
-		return model.Job{}, errors.New("job manager is shut down")
+		return model.Job{}, errManagerShutdown
 	}
 	if owner, exists := m.outputs[targetKey]; exists {
 		m.mu.Unlock()
@@ -281,9 +301,9 @@ func (m *Manager) Add(spec model.JobSpec) (model.Job, error) {
 	m.order = append(m.order, id)
 	m.outputs[targetKey] = id
 	m.enqueueJobEventLocked(job)
-	started := m.started
+	shouldWake := m.started && !m.paused
 	m.mu.Unlock()
-	if started {
+	if shouldWake {
 		m.signal()
 	}
 	return cloneJob(job), nil
@@ -293,13 +313,12 @@ func (m *Manager) StartQueue() error {
 	m.mu.Lock()
 	if m.shutdown {
 		m.mu.Unlock()
-		return errors.New("job manager is shut down")
+		return errManagerShutdown
 	}
+	m.paused = false
 	if m.started {
 		m.mu.Unlock()
-		for range runtime.NumCPU() {
-			m.signal()
-		}
+		m.notifyWorkers()
 		return nil
 	}
 	m.started = true
@@ -311,26 +330,99 @@ func (m *Manager) StartQueue() error {
 			m.worker()
 		}()
 	}
-	for range runtime.NumCPU() {
-		m.signal()
-	}
+	m.notifyWorkers()
 	return nil
 }
 
+func (m *Manager) PauseQueue() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.shutdown {
+		return errManagerShutdown
+	}
+	m.paused = true
+	return nil
+}
+
+func (m *Manager) QueueStatus() (started bool, paused bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.started, m.paused
+}
+
 func (m *Manager) RetryJob(jobID string) (model.Job, error) {
+	return m.retryJobInternal(jobID, true, true)
+}
+
+func (m *Manager) RetryFailedJobs() (int, error) {
 	m.mu.Lock()
 	if m.shutdown {
 		m.mu.Unlock()
-		return model.Job{}, errors.New("job manager is shut down")
+		return 0, errManagerShutdown
+	}
+	failedIDs := make([]string, 0)
+	for _, id := range m.order {
+		if job, ok := m.jobs[id]; ok && job.State == model.JobFailed {
+			failedIDs = append(failedIDs, id)
+		}
+	}
+	m.mu.Unlock()
+	if len(failedIDs) == 0 {
+		return 0, nil
+	}
+
+	retried := 0
+	var firstErr error
+	for _, id := range failedIDs {
+		_, err := m.retryJobInternal(id, false, false)
+		if err == nil {
+			retried++
+			continue
+		}
+		if errors.Is(err, errManagerShutdown) {
+			return retried, err
+		}
+		if errors.Is(err, errJobNotFound) || errors.Is(err, errJobNotRetryable) {
+			continue
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+
+	if retried > 0 {
+		m.mu.Lock()
+		shouldWake := !m.shutdown && m.started && !m.paused
+		m.mu.Unlock()
+		if shouldWake {
+			m.notifyWorkers()
+		}
+		return retried, nil
+	}
+	if firstErr != nil {
+		return 0, firstErr
+	}
+	return 0, nil
+}
+
+func (m *Manager) retryJobInternal(jobID string, allowCancelled bool, signalWorker bool) (model.Job, error) {
+	canRetry := func(state model.JobState) bool {
+		return state == model.JobFailed || (allowCancelled && state == model.JobCancelled)
+	}
+
+	m.mu.Lock()
+	if m.shutdown {
+		m.mu.Unlock()
+		return model.Job{}, errManagerShutdown
 	}
 	job, ok := m.jobs[jobID]
 	if !ok {
 		m.mu.Unlock()
-		return model.Job{}, errors.New("job not found")
+		return model.Job{}, errJobNotFound
 	}
-	if job.State != model.JobFailed && job.State != model.JobCancelled {
+	if !canRetry(job.State) {
 		m.mu.Unlock()
-		return model.Job{}, errors.New("only failed or cancelled jobs can be retried")
+		return model.Job{}, errJobNotRetryable
 	}
 	target := job.Spec.OutputPath
 	overwrite := job.Spec.OverwriteConfirmed
@@ -355,16 +447,16 @@ func (m *Manager) RetryJob(jobID string) (model.Job, error) {
 	m.mu.Lock()
 	if m.shutdown {
 		m.mu.Unlock()
-		return model.Job{}, errors.New("job manager is shut down")
+		return model.Job{}, errManagerShutdown
 	}
 	job, ok = m.jobs[jobID]
 	if !ok {
 		m.mu.Unlock()
-		return model.Job{}, errors.New("job not found")
+		return model.Job{}, errJobNotFound
 	}
-	if job.State != model.JobFailed && job.State != model.JobCancelled {
+	if !canRetry(job.State) {
 		m.mu.Unlock()
-		return model.Job{}, errors.New("only failed or cancelled jobs can be retried")
+		return model.Job{}, errJobNotRetryable
 	}
 	if owner, exists := m.outputs[targetKey]; exists && owner != jobID {
 		m.mu.Unlock()
@@ -373,12 +465,14 @@ func (m *Manager) RetryJob(jobID string) (model.Job, error) {
 	job.State = model.JobQueued
 	job.Error = ""
 	job.Progress = model.Progress{}
+	job.OutputSizeBytes = 0
+	job.ElapsedMs = 0
 	m.jobs[jobID] = job
 	m.outputs[targetKey] = jobID
 	m.enqueueJobEventLocked(job)
-	started := m.started
+	shouldWake := signalWorker && m.started && !m.paused
 	m.mu.Unlock()
-	if started {
+	if shouldWake {
 		m.signal()
 	}
 	return cloneJob(job), nil
@@ -520,14 +614,17 @@ func (m *Manager) worker() {
 		m.process(job)
 		m.mu.Lock()
 		m.activeJobs--
+		shouldWake := !m.paused && !m.shutdown
 		m.mu.Unlock()
-		m.signal()
+		if shouldWake {
+			m.signal()
+		}
 	}
 }
 
 func (m *Manager) nextQueued() (model.Job, bool) {
 	m.mu.Lock()
-	if m.shutdown || m.activeJobs >= m.maxConcurrent {
+	if m.shutdown || m.paused || !m.started || m.activeJobs >= m.maxConcurrent {
 		m.mu.Unlock()
 		return model.Job{}, false
 	}
@@ -556,11 +653,11 @@ func (m *Manager) process(job model.Job) {
 	engine := m.engine
 	m.mu.Unlock()
 	if ctx == nil || engine == nil {
-		m.finish(job.ID, errors.New("job context is missing"))
+		m.finish(job.ID, errors.New("job context is missing"), time.Time{})
 		return
 	}
 	if err := ctx.Err(); err != nil {
-		m.finish(job.ID, err)
+		m.finish(job.ID, err, time.Time{})
 		return
 	}
 	var totalDuration time.Duration
@@ -568,11 +665,11 @@ func (m *Manager) process(job model.Job) {
 	for i, input := range job.Spec.Inputs {
 		info, err := media.Probe(ctx, engine.FFprobePath(), input)
 		if err != nil {
-			m.finish(job.ID, err)
+			m.finish(job.ID, err, time.Time{})
 			return
 		}
 		if err := validateSpecForInput(job.Spec, info); err != nil {
-			m.finish(job.ID, err)
+			m.finish(job.ID, err, time.Time{})
 			return
 		}
 		infos[i] = info
@@ -581,14 +678,14 @@ func (m *Manager) process(job model.Job) {
 	if job.Spec.Mode == model.JobModeConcatenate {
 		for i := 1; i < len(infos); i++ {
 			if !sameLayout(job.Spec, infos[0], infos[i]) {
-				m.finish(job.ID, fmt.Errorf("concatenate input %q has a different stream layout", infos[i].Path))
+				m.finish(job.ID, fmt.Errorf("concatenate input %q has a different stream layout", infos[i].Path), time.Time{})
 				return
 			}
 		}
 	}
 	temp, err := tempOutput(job.Spec.OutputPath)
 	if err != nil {
-		m.finish(job.ID, err)
+		m.finish(job.ID, err, time.Time{})
 		return
 	}
 	defer os.Remove(temp)
@@ -596,7 +693,7 @@ func (m *Manager) process(job model.Job) {
 	spec.OutputPath = temp
 	args, err := ffmpeg.BuildArgs(spec)
 	if err != nil {
-		m.finish(job.ID, err)
+		m.finish(job.ID, err, time.Time{})
 		return
 	}
 	duration := totalDuration
@@ -609,22 +706,23 @@ func (m *Manager) process(job model.Job) {
 		duration = 0
 	}
 	if err := ctx.Err(); err != nil {
-		m.finish(job.ID, err)
+		m.finish(job.ID, err, time.Time{})
 		return
 	}
 	if err := m.acquireProcess(ctx); err != nil {
-		m.finish(job.ID, err)
+		m.finish(job.ID, err, time.Time{})
 		return
 	}
 	if err := ctx.Err(); err != nil {
 		m.releaseProcess()
-		m.finish(job.ID, err)
+		m.finish(job.ID, err, time.Time{})
 		return
 	}
 	if !m.setState(job.ID, model.JobRunning, "") {
 		m.releaseProcess()
 		return
 	}
+	startedAt := time.Now()
 
 	var (
 		lastEmit     time.Time
@@ -661,18 +759,18 @@ func (m *Manager) process(job model.Job) {
 	})
 	m.releaseProcess()
 	if err != nil {
-		m.finish(job.ID, err)
+		m.finish(job.ID, err, startedAt)
 		return
 	}
 	if hasProgress && !emittedLast {
 		emitProgress(lastProgress)
 	}
-	if err := m.commitOutput(job.ID, ctx, temp, job.Spec.OutputPath, job.Spec.OverwriteConfirmed); err != nil {
-		m.finish(job.ID, err)
+	if err := m.commitOutput(job.ID, ctx, temp, job.Spec.OutputPath, job.Spec.OverwriteConfirmed, startedAt); err != nil {
+		m.finish(job.ID, err, startedAt)
 	}
 }
 
-func (m *Manager) commitOutput(id string, ctx context.Context, temp, target string, overwrite bool) error {
+func (m *Manager) commitOutput(id string, ctx context.Context, temp, target string, overwrite bool, startedAt time.Time) error {
 	m.mu.Lock()
 	job, ok := m.jobs[id]
 	if !ok || job.State != model.JobRunning {
@@ -689,13 +787,27 @@ func (m *Manager) commitOutput(id string, ctx context.Context, temp, target stri
 		return err
 	}
 
+	var outputSizeBytes int64
+	if st, statErr := os.Stat(target); statErr == nil && st.Size() > 0 {
+		outputSizeBytes = st.Size()
+	}
+
 	m.mu.Lock()
 	job, ok = m.jobs[id]
-	if !ok {
+	if !ok || isTerminalState(job.State) {
+		cancel := m.cancel[id]
+		delete(m.cancel, id)
+		delete(m.contexts, id)
+		m.releaseOutputLocked(id, target)
 		m.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
 		return nil
 	}
 	job.State, job.Error = model.JobCompleted, ""
+	job.OutputSizeBytes = outputSizeBytes
+	job.ElapsedMs = elapsedMillis(startedAt)
 	m.jobs[id] = job
 	cancel := m.cancel[id]
 	delete(m.cancel, id)
@@ -724,7 +836,7 @@ func (m *Manager) setState(id string, state model.JobState, message string) bool
 	return true
 }
 
-func (m *Manager) finish(id string, err error) {
+func (m *Manager) finish(id string, err error, startedAt time.Time) {
 	m.mu.Lock()
 	job, ok := m.jobs[id]
 	if !ok {
@@ -754,6 +866,9 @@ func (m *Manager) finish(id string, err error) {
 		job.State, job.Error = model.JobCancelled, ""
 	} else {
 		job.State, job.Error = model.JobFailed, err.Error()
+	}
+	if !startedAt.IsZero() {
+		job.ElapsedMs = elapsedMillis(startedAt)
 	}
 	m.jobs[id] = job
 	cancel := m.cancel[id]
@@ -857,6 +972,23 @@ func (m *Manager) signal() {
 	case m.wake <- struct{}{}:
 	default:
 	}
+}
+
+func (m *Manager) notifyWorkers() {
+	for range runtime.NumCPU() {
+		m.signal()
+	}
+}
+
+func elapsedMillis(startedAt time.Time) int64 {
+	if startedAt.IsZero() {
+		return 0
+	}
+	ms := time.Since(startedAt).Milliseconds()
+	if ms < 1 {
+		return 1
+	}
+	return ms
 }
 
 func (m *Manager) acquireProcess(ctx context.Context) error {

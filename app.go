@@ -27,6 +27,7 @@ import (
 
 const (
 	sleepStatusEvent    = "sleep:status"
+	queueStatusEvent    = "queue:status"
 	ffprobeCheckTimeout = 10 * time.Second
 	maxFFprobeOutBytes  = 4 * 1024
 )
@@ -417,12 +418,48 @@ func (a *App) GetJobs() []model.Job {
 	return manager.GetJobs()
 }
 
+type QueueStatus struct {
+	Started bool `json:"started"`
+	Paused  bool `json:"paused"`
+}
+
+func (a *App) GetQueueStatus() QueueStatus {
+	a.settingsMu.Lock()
+	manager := a.manager
+	a.settingsMu.Unlock()
+	if manager == nil {
+		return QueueStatus{}
+	}
+	started, paused := manager.QueueStatus()
+	return QueueStatus{Started: started, Paused: paused}
+}
+
 func (a *App) StartQueue() error {
 	_, manager, err := a.runtimeComponents()
 	if err != nil {
 		return err
 	}
-	return manager.StartQueue()
+	if err := manager.StartQueue(); err != nil {
+		return err
+	}
+	started, paused := manager.QueueStatus()
+	a.emit(queueStatusEvent, QueueStatus{Started: started, Paused: paused})
+	return nil
+}
+
+func (a *App) PauseQueue() error {
+	a.settingsMu.Lock()
+	manager := a.manager
+	a.settingsMu.Unlock()
+	if manager == nil {
+		return errors.New("ConvertGo media engine is not initialized")
+	}
+	if err := manager.PauseQueue(); err != nil {
+		return err
+	}
+	started, paused := manager.QueueStatus()
+	a.emit(queueStatusEvent, QueueStatus{Started: started, Paused: paused})
+	return nil
 }
 
 func (a *App) RetryJob(jobID string) (model.Job, error) {
@@ -431,6 +468,14 @@ func (a *App) RetryJob(jobID string) (model.Job, error) {
 		return model.Job{}, err
 	}
 	return manager.RetryJob(jobID)
+}
+
+func (a *App) RetryFailedJobs() (int, error) {
+	_, manager, err := a.runtimeComponents()
+	if err != nil {
+		return 0, err
+	}
+	return manager.RetryFailedJobs()
 }
 
 func (a *App) CancelJob(jobID string) error {

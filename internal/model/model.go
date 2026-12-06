@@ -259,9 +259,12 @@ type Progress struct {
 }
 
 type Job struct {
-	ID       string   `json:"id"`
-	Spec     JobSpec  `json:"spec"`
-	State    JobState `json:"state"`
-	Progress Progress `json:"progress"`
-	Error    string   `json:"error"`
+	ID              string   `json:"id"`
+	Spec            JobSpec  `json:"spec"`
+	State           JobState `json:"state"`
+	Progress        Progress `json:"progress"`
+	Error           string   `json:"error"`
+	InputSizeBytes  int64    `json:"inputSizeBytes,omitempty"`
+	OutputSizeBytes int64    `json:"outputSizeBytes,omitempty"`
+	ElapsedMs       int64    `json:"elapsedMs,omitempty"`
 }

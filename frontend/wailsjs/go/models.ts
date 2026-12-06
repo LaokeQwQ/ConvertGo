@@ -124,6 +124,20 @@ export namespace ffmpeg {
 
 export namespace main {
 	
+	export class QueueStatus {
+	    started: boolean;
+	    paused: boolean;
+	
+	    static createFrom(source: any = {}) {
+	        return new QueueStatus(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.started = source["started"];
+	        this.paused = source["paused"];
+	    }
+	}
 	export class SleepInhibitionStatus {
 	    active: boolean;
 	    error: string;
@@ -322,6 +336,9 @@ export namespace model {
 	    state: string;
 	    progress: Progress;
 	    error: string;
+	    inputSizeBytes?: number;
+	    outputSizeBytes?: number;
+	    elapsedMs?: number;
 	
 	    static createFrom(source: any = {}) {
 	        return new Job(source);
@@ -334,6 +351,9 @@ export namespace model {
 	        this.state = source["state"];
 	        this.progress = this.convertValues(source["progress"], Progress);
 	        this.error = source["error"];
+	        this.inputSizeBytes = source["inputSizeBytes"];
+	        this.outputSizeBytes = source["outputSizeBytes"];
+	        this.elapsedMs = source["elapsedMs"];
 	    }
 	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {

@@ -46,6 +46,10 @@ export function GetMaxConcurrency() {
   return window['go']['main']['App']['GetMaxConcurrency']();
 }
 
+export function GetQueueStatus() {
+  return window['go']['main']['App']['GetQueueStatus']();
+}
+
 export function GetSettings() {
   return window['go']['main']['App']['GetSettings']();
 }
@@ -62,12 +66,20 @@ export function ListProfiles() {
   return window['go']['main']['App']['ListProfiles']();
 }
 
+export function PauseQueue() {
+  return window['go']['main']['App']['PauseQueue']();
+}
+
 export function ProbeFile(arg1) {
   return window['go']['main']['App']['ProbeFile'](arg1);
 }
 
 export function RemoveJob(arg1) {
   return window['go']['main']['App']['RemoveJob'](arg1);
+}
+
+export function RetryFailedJobs() {
+  return window['go']['main']['App']['RetryFailedJobs']();
 }
 
 export function RetryJob(arg1) {

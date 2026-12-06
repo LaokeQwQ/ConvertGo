@@ -1,6 +1,8 @@
 package model
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -226,5 +228,41 @@ func TestValidateJobSpecRejectsInvalidHardwareDecodeAndInput(t *testing.T) {
 	spec.Inputs[0] = "\x00"
 	if err := spec.Validate(); err == nil {
 		t.Fatal("NUL-containing input accepted")
+	}
+}
+
+func TestJobMetricsJSONOmitEmptyAndCamelCase(t *testing.T) {
+	empty := Job{ID: "j1", Spec: validSpec(), State: JobQueued}
+	raw, err := json.Marshal(empty)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded := string(raw)
+	for _, key := range []string{"inputSizeBytes", "outputSizeBytes", "elapsedMs"} {
+		if strings.Contains(encoded, key) {
+			t.Errorf("zero-value job JSON should omit %q, got %s", key, encoded)
+		}
+	}
+
+	populated := Job{
+		ID:              "j2",
+		Spec:            validSpec(),
+		State:           JobCompleted,
+		InputSizeBytes:  1048576,
+		OutputSizeBytes: 524288,
+		ElapsedMs:       4321,
+	}
+	raw, err = json.Marshal(populated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var roundTrip map[string]any
+	if err := json.Unmarshal(raw, &roundTrip); err != nil {
+		t.Fatal(err)
+	}
+	if roundTrip["inputSizeBytes"] != float64(1048576) ||
+		roundTrip["outputSizeBytes"] != float64(524288) ||
+		roundTrip["elapsedMs"] != float64(4321) {
+		t.Fatalf("unexpected job metrics JSON: %s", raw)
 	}
 }

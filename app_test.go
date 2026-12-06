@@ -7,7 +7,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"regexp"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1463,5 +1466,206 @@ printf "ok" > "$out"
 	}
 	if fastAcq.Load() != fastRel.Load() {
 		t.Fatalf("sleep inhibitor leak detected: acquired=%d released=%d", fastAcq.Load(), fastRel.Load())
+	}
+}
+
+func TestQueueStatusPauseResumeEventsAndRetryFailedJobs(t *testing.T) {
+	// 1. Pre-startup / nil-manager safety.
+	unstarted := NewApp()
+	if st := unstarted.GetQueueStatus(); st.Started || st.Paused {
+		t.Fatalf("unstarted GetQueueStatus() = %+v, want {false false}", st)
+	}
+	if err := unstarted.PauseQueue(); err == nil {
+		t.Fatal("expected PauseQueue error when manager is nil")
+	}
+	if _, err := unstarted.RetryFailedJobs(); err == nil {
+		t.Fatal("expected RetryFailedJobs error when manager is nil")
+	}
+
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX script helper")
+	}
+	dir := t.TempDir()
+	gateFile := filepath.Join(dir, "gate")
+	firstDone := filepath.Join(dir, "first-done")
+	failFile := filepath.Join(dir, "fail-mode")
+	encodeScript := fmt.Sprintf(`
+out=""
+for arg in "$@"; do out="$arg"; done
+if [ -f %q ]; then
+  echo "forced encode error" >&2
+  exit 1
+fi
+if [ ! -f %q ]; then
+  touch %q
+  printf "frame=1\nout_time_us=100000\nspeed=1.0x\nprogress=continue\n"
+  while [ ! -f %q ]; do sleep 0.01; done
+fi
+printf "frame=30\nout_time_us=2000000\nspeed=2.0x\nprogress=end\n"
+printf "encoded-video-bytes" > "$out"
+`, failFile, firstDone, firstDone, gateFile)
+
+	ffmpegPath, _ := writeFakeFFmpegSuite(t, filepath.Join(dir, "bin"), encodeScript)
+	app := newTestApp(t, ffmpegPath)
+
+	var eventMu sync.Mutex
+	var statusEvents []QueueStatus
+	app.emitEvent = func(name string, data ...any) {
+		if name == queueStatusEvent && len(data) == 1 {
+			if st, ok := data[0].(QueueStatus); ok {
+				eventMu.Lock()
+				statusEvents = append(statusEvents, st)
+				eventMu.Unlock()
+			}
+		}
+	}
+
+	if st := app.GetQueueStatus(); st.Started || st.Paused {
+		t.Fatalf("initial GetQueueStatus() = %+v, want {false false}", st)
+	}
+
+	in := filepath.Join(dir, "in.mp4")
+	inData := []byte("01234567890123456789")
+	if err := os.WriteFile(in, inData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prof := config.Profile{ID: "p", Name: "P", Container: "mp4", VideoEncoder: "libx264", AudioEncoder: "aac"}
+
+	j1, err := app.AddJob(model.JobSpec{Inputs: []string{in}, OutputPath: filepath.Join(dir, "out1.mp4"), Profile: prof})
+	if err != nil {
+		t.Fatal(err)
+	}
+	j2, err := app.AddJob(model.JobSpec{Inputs: []string{in}, OutputPath: filepath.Join(dir, "out2.mp4"), Profile: prof})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j1.InputSizeBytes != int64(len(inData)) {
+		t.Fatalf("AddJob InputSizeBytes = %d, want %d", j1.InputSizeBytes, len(inData))
+	}
+
+	if err := app.StartQueue(); err != nil {
+		t.Fatalf("StartQueue failed: %v", err)
+	}
+	if st := app.GetQueueStatus(); !st.Started || st.Paused {
+		t.Fatalf("GetQueueStatus after StartQueue = %+v, want {true false}", st)
+	}
+	waitForAppJobState(t, app, j1.ID, model.JobRunning)
+
+	// Pause queue: j1 finishes cleanly, j2 stays queued.
+	if err := app.PauseQueue(); err != nil {
+		t.Fatalf("PauseQueue failed: %v", err)
+	}
+	if st := app.GetQueueStatus(); !st.Started || !st.Paused {
+		t.Fatalf("GetQueueStatus after PauseQueue = %+v, want {true true}", st)
+	}
+	if err := os.WriteFile(gateFile, []byte("go"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	j1Done := waitForAppJobState(t, app, j1.ID, model.JobCompleted)
+	if j1Done.InputSizeBytes != int64(len(inData)) || j1Done.OutputSizeBytes != int64(len("encoded-video-bytes")) || j1Done.ElapsedMs < 1 {
+		t.Fatalf("completed j1 metrics unexpected: %+v", j1Done)
+	}
+
+	time.Sleep(120 * time.Millisecond)
+	for _, j := range app.GetJobs() {
+		if j.ID == j2.ID && j.State != model.JobQueued {
+			t.Fatalf("j2 should remain queued while paused, got %q", j.State)
+		}
+	}
+
+	// Resume queue via StartQueue: j2 runs and completes.
+	if err := app.StartQueue(); err != nil {
+		t.Fatalf("resume StartQueue failed: %v", err)
+	}
+	waitForAppJobState(t, app, j2.ID, model.JobCompleted)
+
+	// Verify exact sequence of queue:status events emitted.
+	eventMu.Lock()
+	gotEvents := append([]QueueStatus(nil), statusEvents...)
+	eventMu.Unlock()
+	wantEvents := []QueueStatus{
+		{Started: true, Paused: false},
+		{Started: true, Paused: true},
+		{Started: true, Paused: false},
+	}
+	if len(gotEvents) != len(wantEvents) {
+		t.Fatalf("queue:status events = %+v, want %+v", gotEvents, wantEvents)
+	}
+	for i := range wantEvents {
+		if gotEvents[i] != wantEvents[i] {
+			t.Fatalf("queue:status event[%d] = %+v, want %+v", i, gotEvents[i], wantEvents[i])
+		}
+	}
+
+	// RetryFailedJobs via App: fail 2 jobs, cancel 1 job, then batch-retry only the 2 failed jobs.
+	if err := os.WriteFile(failFile, []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	jf1, err := app.AddJob(model.JobSpec{Inputs: []string{in}, OutputPath: filepath.Join(dir, "f1.mp4"), Profile: prof})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jf2, err := app.AddJob(model.JobSpec{Inputs: []string{in}, OutputPath: filepath.Join(dir, "f2.mp4"), Profile: prof})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForAppJobState(t, app, jf1.ID, model.JobFailed)
+	waitForAppJobState(t, app, jf2.ID, model.JobFailed)
+
+	if err := app.PauseQueue(); err != nil {
+		t.Fatal(err)
+	}
+	jCancel, err := app.AddJob(model.JobSpec{Inputs: []string{in}, OutputPath: filepath.Join(dir, "c1.mp4"), Profile: prof})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := app.CancelJob(jCancel.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(failFile); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.StartQueue(); err != nil {
+		t.Fatal(err)
+	}
+
+	retried, err := app.RetryFailedJobs()
+	if err != nil {
+		t.Fatalf("App.RetryFailedJobs failed: %v", err)
+	}
+	if retried != 2 {
+		t.Fatalf("App.RetryFailedJobs() = %d, want 2", retried)
+	}
+	waitForAppJobState(t, app, jf1.ID, model.JobCompleted)
+	waitForAppJobState(t, app, jf2.ID, model.JobCompleted)
+	for _, j := range app.GetJobs() {
+		if j.ID == jCancel.ID && j.State != model.JobCancelled {
+			t.Fatalf("cancelled job %s changed state to %q after RetryFailedJobs", j.ID, j.State)
+		}
+	}
+}
+
+func TestExportedAppMethodsMatchWailsBindings(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("frontend", "wailsjs", "go", "main", "App.d.ts"))
+	if err != nil {
+		t.Fatalf("read App.d.ts: %v", err)
+	}
+	re := regexp.MustCompile(`(?m)^export function ([A-Za-z0-9_]+)\(`)
+	matches := re.FindAllStringSubmatch(string(raw), -1)
+	want := make([]string, 0, len(matches))
+	for _, m := range matches {
+		want = append(want, m[1])
+	}
+	sort.Strings(want)
+
+	appType := reflect.TypeOf(&App{})
+	got := make([]string, 0, appType.NumMethod())
+	for i := range appType.NumMethod() {
+		got = append(got, appType.Method(i).Name)
+	}
+	sort.Strings(got)
+
+	if len(got) != 29 || !reflect.DeepEqual(got, want) {
+		t.Fatalf("exported App methods mismatch Wails bindings:\n got (%d): %v\nwant (%d): %v", len(got), got, len(want), want)
 	}
 }

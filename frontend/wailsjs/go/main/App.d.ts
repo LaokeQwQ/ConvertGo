@@ -29,6 +29,8 @@ export function GetJobs():Promise<Array<model.Job>>;
 
 export function GetMaxConcurrency():Promise<number>;
 
+export function GetQueueStatus():Promise<main.QueueStatus>;
+
 export function GetSettings():Promise<config.Settings>;
 
 export function GetSleepInhibitionStatus():Promise<main.SleepInhibitionStatus>;
@@ -37,9 +39,13 @@ export function ListFonts():Promise<Array<string>>;
 
 export function ListProfiles():Promise<Array<config.Profile>>;
 
+export function PauseQueue():Promise<void>;
+
 export function ProbeFile(arg1:string):Promise<media.MediaInfo>;
 
 export function RemoveJob(arg1:string):Promise<void>;
+
+export function RetryFailedJobs():Promise<number>;
 
 export function RetryJob(arg1:string):Promise<model.Job>;
 
