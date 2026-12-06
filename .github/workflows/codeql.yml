@@ -57,7 +57,7 @@ jobs:
       - name: Build Go packages for CodeQL
         run: go build -tags webkit2_41 ./...
       - name: Analyze Go and upload SARIF
-        uses: github/codeql-action/analyze@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4
         with:
           category: /language:go
           upload: always
@@ -85,7 +85,7 @@ jobs:
               - frontend/dist/**
               - frontend/node_modules/**
       - name: Analyze JavaScript and TypeScript and upload SARIF
-        uses: github/codeql-action/analyze@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4
         with:
           category: /language:javascript-typescript
           upload: always
