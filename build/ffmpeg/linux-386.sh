@@ -28,7 +28,20 @@ with archive.open('rb') as source:
     if hashlib.file_digest(source, 'sha256').hexdigest() != entry['sha256']:
         raise RuntimeError('Go toolchain checksum mismatch')
 with tarfile.open(archive) as source:
-    source.extractall('/usr/local', filter='data')
+    if hasattr(tarfile, 'data_filter'):
+        source.extractall('/usr/local', filter='data')
+    else:
+        base = Path('/usr/local').resolve()
+        members = source.getmembers()
+        for member in members:
+            if member.isdev():
+                raise RuntimeError('refusing device entry: ' + member.name)
+            target = (base / member.name).resolve()
+            target.relative_to(base)
+            if member.issym() or member.islnk():
+                link_base = base if member.islnk() else target.parent
+                (link_base / member.linkname).resolve().relative_to(base)
+        source.extractall('/usr/local', members=members)
 PY
 export PATH="/usr/local/go/bin:/root/go/bin:$PATH"
 export GOARCH=386 GOOS=linux CGO_ENABLED=1
