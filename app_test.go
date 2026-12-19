@@ -754,8 +754,13 @@ printf "encoded" > "$out"
 	}
 	waitForAppJobState(t, app, j2.ID, model.JobCancelled)
 	waitForAppJobState(t, app, j3.ID, model.JobCancelled)
-	if app.hasActiveJobs() {
-		t.Fatal("expected hasActiveJobs() == false after CancelAllJobs")
+	// The worker releases its slot after publishing the cancelled state.
+	deadline := time.Now().Add(5 * time.Second)
+	for app.hasActiveJobs() {
+		if time.Now().After(deadline) {
+			t.Fatal("queue did not become idle after CancelAllJobs")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 
 	// RetryJob on j1 with failFlag set -> fails -> retry again with gate released -> completes!
